@@ -106,27 +106,6 @@ func (h *headerRoute) route(t *testing.T, windows map[string]string) {
 	}
 }
 
-func TestRoute_ExhaustedHeadersRecordUtilizationOne(t *testing.T) {
-	for _, provider := range headerProviders {
-		t.Run(string(provider), func(t *testing.T) {
-			h := newHeaderRoute(t, provider)
-			h.route(t, map[string]string{"tokens.remaining": "0", "tokens.limit": "1000", "tokens.reset": "future"})
-
-			row, ok := h.st.LatestQuotaSnapshot(context.Background(), headerBackendID)
-			if !ok {
-				t.Fatal("expected a quota_snapshots row, found none")
-			}
-			if row.Utilization == nil || *row.Utilization != 1.0 {
-				t.Fatalf("utilization = %v, want 1.0", row.Utilization)
-			}
-			snap := h.r.states[headerBackendID].Snapshot()
-			if !snap.QuotaExhausted || row.ResetsAt == nil || *row.ResetsAt != snap.QuotaResetAt.Unix() {
-				t.Errorf("exhausted = %v, state reset = %v, row reset = %v", snap.QuotaExhausted, snap.QuotaResetAt, row.ResetsAt)
-			}
-		})
-	}
-}
-
 // elapse moves the backend's stored quota reset d into the past, standing in
 // for d of wall clock.
 func elapse(bs *state.BackendState, d time.Duration) {
@@ -187,8 +166,13 @@ func TestRoute_ExhaustedWindowComesBack(t *testing.T) {
 					if (row.ResetsAt != nil) != tc.wantReset {
 						t.Fatalf("round %d: row reset = %v, want present=%v", round, row.ResetsAt, tc.wantReset)
 					}
-					if snap := bs.Snapshot(); !snap.QuotaExhausted || snap.Status != state.StatusOffline {
+					snap := bs.Snapshot()
+					if !snap.QuotaExhausted || snap.Status != state.StatusOffline {
 						t.Fatalf("round %d: exhausted = %v, status = %s", round, snap.QuotaExhausted, snap.Status)
+					}
+					if tc.wantReset && (*row.Utilization != 1.0 || *row.ResetsAt != snap.QuotaResetAt.Unix()) {
+						t.Fatalf("round %d: utilization = %v, row reset = %d, state reset = %v",
+							round, *row.Utilization, *row.ResetsAt, snap.QuotaResetAt)
 					}
 
 					if tc.backAfter > 0 {
@@ -252,23 +236,36 @@ func TestRoute_ReportedZeroReplacesInMemoryRateLimits(t *testing.T) {
 			bs := h.r.states[headerBackendID]
 			// Without limits no window is exhausted-capable, so the backend stays
 			// routable and only the in-memory values are under test.
+			both := map[string]string{"tokens.remaining": "500", "tokens.reset": "future",
+				"requests.remaining": "7", "requests.reset": "future"}
 			for _, step := range []struct {
+				name                     string
 				windows                  map[string]string
 				wantTokens, wantRequests int64
+				keepsTokens, keepsReqs   bool // that window's reset time must not move
 			}{
-				{map[string]string{"tokens.remaining": "500", "requests.remaining": "7"}, 500, 7},
-				{map[string]string{"tokens.remaining": "0", "requests.remaining": "7"}, 0, 7},
-				{map[string]string{"tokens.remaining": "500", "requests.remaining": "7"}, 500, 7},
-				{map[string]string{"tokens.remaining": "0", "requests.remaining": "0"}, 0, 0},
-				{nil, 0, 0},
-				{map[string]string{"tokens.remaining": "500", "requests.remaining": "7"}, 500, 7},
-				{nil, 500, 7},
+				{name: "both sent", windows: both, wantTokens: 500, wantRequests: 7},
+				{name: "tokens 0 sent alone", windows: map[string]string{"tokens.remaining": "0", "tokens.reset": "future"},
+					wantTokens: 0, wantRequests: 7, keepsReqs: true},
+				{name: "both sent again", windows: both, wantTokens: 500, wantRequests: 7},
+				{name: "requests 0 sent alone", windows: map[string]string{"requests.remaining": "0", "requests.reset": "future"},
+					wantTokens: 500, wantRequests: 0, keepsTokens: true},
+				{name: "both 0", windows: map[string]string{"tokens.remaining": "0", "requests.remaining": "0"}},
+				{name: "both sent once more", windows: both, wantTokens: 500, wantRequests: 7},
+				{name: "no headers", wantTokens: 500, wantRequests: 7, keepsTokens: true, keepsReqs: true},
 			} {
+				before := bs.Snapshot()
 				h.route(t, step.windows)
 				snap := bs.Snapshot()
 				if snap.RateLimitTokensRemaining != step.wantTokens || snap.RateLimitRequestsRemaining != step.wantRequests {
-					t.Fatalf("after %v: tokens = %d, requests = %d", step.windows,
+					t.Fatalf("%s: tokens = %d, requests = %d", step.name,
 						snap.RateLimitTokensRemaining, snap.RateLimitRequestsRemaining)
+				}
+				if step.keepsTokens && (before.RateLimitTokensResetAt.IsZero() || !snap.RateLimitTokensResetAt.Equal(before.RateLimitTokensResetAt)) {
+					t.Fatalf("%s: tokens reset = %v, was %v", step.name, snap.RateLimitTokensResetAt, before.RateLimitTokensResetAt)
+				}
+				if step.keepsReqs && (before.RateLimitRequestsResetAt.IsZero() || !snap.RateLimitRequestsResetAt.Equal(before.RateLimitRequestsResetAt)) {
+					t.Fatalf("%s: requests reset = %v, was %v", step.name, snap.RateLimitRequestsResetAt, before.RateLimitRequestsResetAt)
 				}
 			}
 		})
