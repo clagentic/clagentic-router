@@ -1483,21 +1483,58 @@ func TestEnsureSourceCheckout_ExistingDirNotGit(t *testing.T) {
 	}
 }
 
+// isolateGit keeps git, in the test and in the code under test, off the global
+// and system config and off any repository the environment names.
+func isolateGit(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		// Setenv first so the inherited value is restored after the test.
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatalf("unset %s: %v", name, err)
+		}
+	}
+}
+
+// gitIn runs git in dir and returns its trimmed output.
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// commitFile commits one new file in the repository at dir, under an identity
+// set for that repository only.
+func commitFile(t *testing.T, dir, name string) {
+	t.Helper()
+	gitIn(t, dir, "config", "user.email", "test@example.com")
+	gitIn(t, dir, "config", "user.name", "test")
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	gitIn(t, dir, "add", name)
+	gitIn(t, dir, "commit", "-m", name)
+}
+
 // TestEnsureSourceCheckout_ExistingGitRepo_NoUpstream_FailsLoudly verifies
 // the present + already-a-git-repo branch runs `git pull --ff-only` rather
-// than cloning — using this repo's own checkout (read-only: git pull
-// --ff-only against a checkout with no upstream tracking branch configured
-// is expected to error, which is itself the correct, loud failure mode for
-// a local dev checkout, not a false "success").
+// than cloning, and that a checkout with no upstream is an error naming the
+// failed pull, not a false "success".
 func TestEnsureSourceCheckout_ExistingGitRepo_NoUpstream_FailsLoudly(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping git-invoking test in -short mode")
 	}
-	repoRoot, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd: %v", err)
-	}
-	repoRoot = filepath.Dir(filepath.Dir(repoRoot)) // cmd/clagentic-router -> repo root
+	isolateGit(t)
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-b", "main")
+	commitFile(t, dir, "README")
 
 	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
@@ -1505,11 +1542,13 @@ func TestEnsureSourceCheckout_ExistingGitRepo_NoUpstream_FailsLoudly(t *testing.
 	}
 	defer devNull.Close()
 
-	// This checkout's current branch may or may not have an upstream in the
-	// test environment; either a clean pull or a "no upstream" error is
-	// consistent with "never silently merges/resets" — only assert it never
-	// panics and returns some definite outcome (err or nil), not a specific one.
-	_ = ensureSourceCheckout(repoRoot, "", devNull)
+	err = ensureSourceCheckout(dir, "", devNull)
+	if err == nil {
+		t.Fatal("expected the pull to fail for a checkout with no upstream, got nil")
+	}
+	if want := "git pull --ff-only in " + dir + " failed"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q does not name the failed pull (%q)", err.Error(), want)
+	}
 }
 
 // TestCheckGoToolchain_FoundOnPath verifies checkGoToolchain succeeds when
@@ -1665,11 +1704,12 @@ func TestEnsureSourceCheckout_OriginMismatch_FailsWithBothURLs(t *testing.T) {
 
 // TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully verifies the
 // non-mismatch case still works end-to-end: same repo_url as origin pulls
-// cleanly with no error.
+// cleanly and the checkout ends at the commit origin is ahead by.
 func TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping git-invoking test in -short mode")
 	}
+	isolateGit(t)
 	root := t.TempDir()
 	repoA := initBareRepo(t, filepath.Join(root, "repo-a.git"))
 	seedBareRepo(t, repoA)
@@ -1684,9 +1724,18 @@ func TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully(t *testing.T) {
 	if err := gitClone(repoA, checkout); err != nil {
 		t.Fatalf("gitClone(repoA): %v", err)
 	}
+	ahead := filepath.Join(root, "ahead")
+	if err := gitClone(repoA, ahead); err != nil {
+		t.Fatalf("gitClone(repoA) again: %v", err)
+	}
+	commitFile(t, ahead, "NEXT")
+	gitIn(t, ahead, "push", "origin", "HEAD:refs/heads/main")
 
 	if err := ensureSourceCheckout(checkout, repoA, devNull); err != nil {
 		t.Fatalf("ensureSourceCheckout with matching repo_url: %v", err)
+	}
+	if got, want := gitIn(t, checkout, "rev-parse", "HEAD"), gitIn(t, ahead, "rev-parse", "HEAD"); got != want {
+		t.Errorf("checkout HEAD = %s, want origin's %s", got, want)
 	}
 }
 
