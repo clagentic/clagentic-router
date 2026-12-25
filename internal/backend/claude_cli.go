@@ -874,7 +874,11 @@ func (a *ClaudeCLIAdapter) Invoke(ctx context.Context, req *Request) (*Response,
 		if strings.Contains(err.Error(), "no such file") {
 			bin = a.refreshBin()
 			if bin == "" {
-				return nil, &InvokeError{Type: ErrTypeNotFound, Raw: "claude binary not found"}
+				raw := "claude binary not found: " + subprocessCause(err)
+				slog.Info("claude_cli invoke failed",
+					"backend", a.id, "error_type", ErrTypeNotFound, "reason", raw,
+					"request_id", RequestIDFromCtx(ctx))
+				return nil, &InvokeError{Type: ErrTypeNotFound, Raw: raw}
 			}
 		}
 		if exitCode == 0 {
@@ -892,15 +896,15 @@ func (a *ClaudeCLIAdapter) Invoke(ctx context.Context, req *Request) (*Response,
 		text := extractClassificationText(stdout.Bytes(), stderr.String())
 		errType, patternID := ClassifyErrorWithPattern(text, exitCode)
 		resetAt := ParseResetTime(text)
-		slog.Info("claude_cli invoke failed",
+		logger, raw := explainSilentFailure("claude_cli", err, &stdout, &stderr, truncate(text, 500))
+		logger.Info("claude_cli invoke failed",
 			"backend", a.id, "exit_code", exitCode, "error_type", errType, "reset_at", resetAt,
 			"request_id", RequestIDFromCtx(ctx),
 			"stderr_len", stderr.Len(), "stdout_len", stdout.Len(), "matched_pattern_id", patternID)
 		slog.Debug("claude_cli invoke failed: classified text excerpt",
 			"backend", a.id, "request_id", RequestIDFromCtx(ctx),
 			"classified_text_excerpt", ClassifiedTextExcerpt(text, patternID))
-		ie := &InvokeError{Type: errType, Raw: truncate(text, 500)}
-		return nil, ie
+		return nil, &InvokeError{Type: errType, Raw: raw}
 	}
 
 	// Parse stream-json output: scan line by line.

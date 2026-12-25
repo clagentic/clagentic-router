@@ -3,8 +3,13 @@
 package backend
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
 	"os/exec"
+	"syscall"
 	"time"
 )
 
@@ -35,4 +40,42 @@ func newBoundedCommand(ctx context.Context, bin string, args ...string) *exec.Cm
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.WaitDelay = SubprocessWaitDelay
 	return cmd
+}
+
+// explainSilentFailure returns the logger and the InvokeError.Raw text for a
+// failed run. A program that wrote nothing leaves classified empty, so both
+// then carry the cause; otherwise they are the default logger and classified.
+//
+// The cause is for people and must never be classified: "permission denied"
+// from a program that did not start would read as an auth failure.
+func explainSilentFailure(adapter string, err error, stdout, stderr *bytes.Buffer, classified string) (*slog.Logger, string) {
+	if stdout.Len() > 0 || stderr.Len() > 0 {
+		return slog.Default(), classified
+	}
+	reason := adapter + ": no output from the program: " + subprocessCause(err)
+	return slog.With("reason", reason), reason
+}
+
+// subprocessCause names why a run failed. It is built only from the exit state,
+// the system's error and fixed sentinel errors, never from err.Error(), which
+// carries the program path.
+func subprocessCause(err error) string {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.String()
+	}
+	var path *fs.PathError
+	if errors.As(err, &path) {
+		return path.Op + ": " + path.Err.Error()
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	for _, known := range []error{exec.ErrNotFound, exec.ErrWaitDelay, context.Canceled} {
+		if errors.Is(err, known) {
+			return known.Error()
+		}
+	}
+	return "unrecognised error"
 }

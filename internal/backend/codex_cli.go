@@ -308,7 +308,11 @@ func (a *CodexCLIAdapter) Invoke(ctx context.Context, req *Request) (*Response, 
 		if strings.Contains(err.Error(), "no such file") {
 			bin = a.refreshBin()
 			if bin == "" {
-				return nil, &InvokeError{Type: ErrTypeNotFound, Raw: "codex binary not found"}
+				raw := "codex binary not found: " + subprocessCause(err)
+				slog.Info("codex_cli invoke failed",
+					"backend", a.id, "error_type", ErrTypeNotFound, "reason", raw,
+					"request_id", RequestIDFromCtx(ctx))
+				return nil, &InvokeError{Type: ErrTypeNotFound, Raw: raw}
 			}
 		}
 		if exitCode == 0 {
@@ -328,14 +332,15 @@ func (a *CodexCLIAdapter) Invoke(ctx context.Context, req *Request) (*Response, 
 		// the tail text the auth/quota/rate-limit patterns need to match.
 		text := codexClassificationText(stdout.Bytes(), stderr.String())
 		errType, patternID := ClassifyErrorWithPattern(text, exitCode)
-		slog.Info("codex_cli invoke failed",
+		logger, raw := explainSilentFailure("codex_cli", err, &stdout, &stderr, truncate(text, 500))
+		logger.Info("codex_cli invoke failed",
 			"backend", a.id, "exit_code", exitCode, "error_type", errType,
 			"request_id", RequestIDFromCtx(ctx),
 			"stderr_len", stderr.Len(), "stdout_len", stdout.Len(), "matched_pattern_id", patternID)
 		slog.Debug("codex_cli invoke failed: classified text excerpt",
 			"backend", a.id, "request_id", RequestIDFromCtx(ctx),
 			"classified_text_excerpt", ClassifiedTextExcerpt(text, patternID))
-		return nil, &InvokeError{Type: errType, Raw: truncate(text, 500)}
+		return nil, &InvokeError{Type: errType, Raw: raw}
 	}
 
 	// Zero exit: parse the JSONL stream for a terminal event. This is the

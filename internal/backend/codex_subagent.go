@@ -205,7 +205,11 @@ func (a *CodexSubagentAdapter) Invoke(ctx context.Context, req *Request) (*Respo
 		if strings.Contains(err.Error(), "no such file") {
 			bin = a.refreshBin()
 			if bin == "" {
-				return nil, &InvokeError{Type: ErrTypeNotFound, Raw: "claude binary not found"}
+				raw := "claude binary not found: " + subprocessCause(err)
+				slog.Info("codex_subagent invoke failed",
+					"backend", a.id, "error_type", ErrTypeNotFound, "reason", raw,
+					"request_id", RequestIDFromCtx(ctx))
+				return nil, &InvokeError{Type: ErrTypeNotFound, Raw: raw}
 			}
 		}
 		if exitCode == 0 {
@@ -224,14 +228,15 @@ func (a *CodexSubagentAdapter) Invoke(ctx context.Context, req *Request) (*Respo
 		// ClassifyErrorWithPattern/ClassifiedTextExcerpt saw.
 		combined := stderr.String() + stdout.String()
 		errType, patternID := ClassifyErrorWithPattern(combined, exitCode)
-		slog.Info("codex_subagent invoke failed",
+		logger, raw := explainSilentFailure("codex_subagent", err, &stdout, &stderr, truncate(combined, 500))
+		logger.Info("codex_subagent invoke failed",
 			"backend", a.id, "exit_code", exitCode, "error_type", errType,
 			"request_id", RequestIDFromCtx(ctx),
 			"stderr_len", stderr.Len(), "stdout_len", stdout.Len(), "matched_pattern_id", patternID)
 		slog.Debug("codex_subagent invoke failed: classified text excerpt",
 			"backend", a.id, "request_id", RequestIDFromCtx(ctx),
 			"classified_text_excerpt", ClassifiedTextExcerpt(combined, patternID))
-		return nil, &InvokeError{Type: errType, Raw: truncate(combined, 500)}
+		return nil, &InvokeError{Type: errType, Raw: raw}
 	}
 
 	// Try JSON parse (claude --output-format json)
