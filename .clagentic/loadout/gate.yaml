@@ -1,0 +1,4 @@
+# Merge gate. Read from the pull request's base commit, not its head, so a
+# change here applies to pull requests opened against a base that holds it.
+merge:
+  required_reviewer_roles: [reviewer, security]
