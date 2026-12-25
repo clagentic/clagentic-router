@@ -4,6 +4,7 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -62,5 +63,127 @@ func TestRoute_LowEstimateOnHealthyBackendStillRoutes(t *testing.T) {
 				t.Errorf("status = %s, want healthy", snap.Status)
 			}
 		})
+	}
+}
+
+func TestApplyRateLimitEvent_WithoutUtilization(t *testing.T) {
+	cases := []struct {
+		status        string
+		wantRemaining int64
+	}{
+		{status: "allowed", wantRemaining: -1},
+		{status: "allowed_warning", wantRemaining: 100},
+		{status: "rejected", wantRemaining: 100},
+	}
+	for _, tc := range cases {
+		for _, overage := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, overage %v", tc.status, overage), func(t *testing.T) {
+				r := scoredRouter(nil)
+				bs := r.states["b"]
+				bs.RecordSuccess(1, 1, 0, 1, 3, 6)
+				resetAt := time.Now().Add(time.Hour)
+				bs.SetQuotaFromUsage(100, 1000, resetAt)
+
+				r.applyRateLimitEvent(context.Background(), "b", &backend.RateLimitEvent{
+					Status: tc.status, IsUsingOverage: overage, ResetsAt: resetAt.Add(time.Hour),
+				}, time.Time{})
+
+				snap := bs.Snapshot()
+				if snap.QuotaTokensRemaining != tc.wantRemaining || snap.Status != state.StatusHealthy || snap.QuotaExhausted {
+					t.Errorf("remaining = %d, status = %s, exhausted = %v",
+						snap.QuotaTokensRemaining, snap.Status, snap.QuotaExhausted)
+				}
+				if tc.status != "allowed" && !snap.QuotaResetAt.Equal(resetAt) {
+					t.Errorf("reset moved to %v", snap.QuotaResetAt)
+				}
+			})
+		}
+	}
+}
+
+// quota_low fires with the reading that crosses the threshold, once, and never
+// from an estimate that is out of date.
+func TestQuotaLowAlert_OncePerCrossing(t *testing.T) {
+	low, high := 0.95, 0.5
+	event := func(status string, u *float64, resetAt time.Time) *backend.RateLimitEvent {
+		return &backend.RateLimitEvent{Status: status, Utilization: u, ResetsAt: resetAt}
+	}
+	ahead := time.Now().Add(time.Hour)
+	steps := []struct {
+		name  string
+		event *backend.RateLimitEvent
+		want  int
+	}{
+		{name: "out of date on arrival", event: event("allowed_warning", &low, time.Unix(0, 0)), want: 0},
+		{name: "crossing", event: event("allowed_warning", &low, ahead), want: 1},
+		{name: "still low", event: event("allowed_warning", &low, ahead), want: 1},
+		{name: "warning without utilization", event: event("allowed_warning", nil, ahead), want: 1},
+		{name: "success without an event", want: 1},
+		{name: "below the threshold", event: event("allowed", nil, ahead), want: 1},
+		{name: "second crossing", event: event("allowed_warning", &low, ahead), want: 2},
+		{name: "recovered", event: event("allowed", &high, ahead), want: 2},
+		{name: "third crossing", event: event("allowed_warning", &low, ahead), want: 3},
+	}
+
+	var next *backend.RateLimitEvent
+	r := scoredRouter(func() *backend.Response { return &backend.Response{Content: "ok", RateLimitEvent: next} })
+	r.cfg.Routing.QuotaWarningThreshold = 0.2
+	fired := 0
+	r.alertHook = func(n Notification) {
+		if n.Event == "quota_low" {
+			fired++
+		}
+	}
+	for _, step := range steps {
+		next = step.event
+		if _, _, err := r.Route(context.Background(), testReq(), []string{"b"}); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if fired != step.want {
+			t.Fatalf("%s: quota_low fired %d times, want %d", step.name, fired, step.want)
+		}
+	}
+}
+
+func TestUsagePollerEstimate_UnknownAfterThreeMissedPolls(t *testing.T) {
+	r := scoredRouter(nil)
+	r.cfg.Routing.QuotaWarningThreshold = 0.2
+	var alerts []int64
+	r.alertHook = func(n Notification) { alerts = append(alerts, n.Snapshot.QuotaTokensRemaining) }
+	p := backend.NewUsagePoller("b", "k", "", 20*time.Millisecond, nil)
+	r.RegisterUsagePollers([]*backend.UsagePoller{p})
+
+	p.OnUpdate(backend.UsageSample{RemainingUSD: 1, TotalUSD: 100, ResetAt: time.Now().Add(time.Hour)})
+	if len(alerts) != 1 || alerts[0] != 1_000_000 {
+		t.Fatalf("quota_low estimates = %v, want one of 1000000", alerts)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := r.states["b"].Snapshot().QuotaTokensRemaining; got != -1 {
+		t.Errorf("after the missed polls: remaining = %d, want -1", got)
+	}
+}
+
+// One refusal of a request for its size must not keep small ones away.
+func TestRoute_SmallRequestAfterSizeRefusal(t *testing.T) {
+	r := newMultiRouter(map[string]func(context.Context, *backend.Request) (*backend.Response, error){
+		"first": func(_ context.Context, req *backend.Request) (*backend.Response, error) {
+			if len(req.Messages[0].Content) > 1000 {
+				return nil, &backend.InvokeError{Type: backend.ErrTypeUnknown, Raw: "prompt is too long"}
+			}
+			return &backend.Response{Content: "ok"}, nil
+		},
+		"second": okFn,
+	}, nil)
+	r.cfg.Routing.Strategy = "scored"
+	r.cfg.Backends["first"].CostWeight = 2
+
+	for _, step := range []struct {
+		chars int
+		want  string
+	}{{chars: 2000, want: "second"}, {chars: 10, want: "first"}} {
+		_, meta, err := r.Route(context.Background(), sizedReq(step.chars), []string{"first", "second"})
+		if err != nil || meta.BackendID != step.want {
+			t.Fatalf("%d chars: meta = %+v, err = %v, want %s", step.chars, meta, err, step.want)
+		}
 	}
 }

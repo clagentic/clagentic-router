@@ -146,3 +146,79 @@ func TestRateLimitFieldsEphemeral_NotRestoredFromSnapshot(t *testing.T) {
 		t.Errorf("after RestoreFromSnapshot: RateLimitTokensResetAt = %v, want zero time (ephemeral)", snap2.RateLimitTokensResetAt)
 	}
 }
+
+// --- how long a quota estimate is known ---
+
+func TestQuotaEstimateIsKnownOnlyWhileItIsCurrent(t *testing.T) {
+	hour := func() time.Time { return time.Now().Add(time.Hour) }
+	cases := []struct {
+		name  string
+		apply func(*BackendState)
+		lasts time.Duration
+	}{
+		{name: "reading with a reset time", lasts: time.Hour, apply: func(bs *BackendState) {
+			bs.SetQuotaFromUsage(10, 1000, hour())
+		}},
+		{name: "reading without a usable reset", lasts: EstimateFallbackTTL, apply: func(bs *BackendState) {
+			bs.SetQuotaFromUsage(10, 1000, time.Time{})
+		}},
+		{name: "polled reading", lasts: 3 * time.Minute, apply: func(bs *BackendState) {
+			bs.SetQuotaFromPoll(10, 1000, hour(), time.Minute)
+		}},
+		{name: "polled reading whose reset comes first", lasts: time.Hour, apply: func(bs *BackendState) {
+			bs.SetQuotaFromPoll(10, 1000, hour(), 24*time.Hour)
+		}},
+		{name: "restored with a reset time", lasts: time.Hour, apply: func(bs *BackendState) {
+			bs.RestoreFromSnapshot(Snapshot{QuotaTokensRemaining: 10, QuotaTokensTotal: 1000, QuotaResetAt: hour()})
+		}},
+		{name: "restored without a reset time", lasts: EstimateFallbackTTL, apply: func(bs *BackendState) {
+			bs.RestoreFromSnapshot(Snapshot{QuotaTokensRemaining: 10, QuotaTokensTotal: 1000, UpdatedAt: time.Now()})
+		}},
+		{name: "restored for a polled backend", lasts: 3 * time.Minute, apply: func(bs *BackendState) {
+			bs.RestoreFromSnapshot(Snapshot{QuotaTokensRemaining: 10, QuotaTokensTotal: 1000, QuotaResetAt: hour()})
+			bs.LimitPolledEstimate(time.Minute)
+		}},
+	}
+
+	for _, tc := range cases {
+		for _, status := range []Status{StatusHealthy, StatusDegraded, StatusOffline} {
+			t.Run(tc.name+", "+string(status), func(t *testing.T) {
+				bs := New("b")
+				tc.apply(bs)
+				bs.Status = status
+				bs.RecordSuccess(500, 500, 0, 1, 3, 6)
+				bs.Status = status
+				if got := bs.Snapshot().QuotaTokensRemaining; got != 10 {
+					t.Fatalf("while current, after a success: remaining = %d, want 10", got)
+				}
+				if off := time.Until(bs.quotaEstimateEnds) - tc.lasts; off > time.Second || off < -time.Second {
+					t.Fatalf("known for %s, want %s", time.Until(bs.quotaEstimateEnds), tc.lasts)
+				}
+
+				bs.quotaEstimateEnds = time.Now()
+				if got := bs.Snapshot().QuotaTokensRemaining; got != -1 {
+					t.Errorf("out of date: remaining = %d, want -1", got)
+				}
+				if fired, _ := bs.TestAndSetQuotaLow(0.2); fired {
+					t.Error("quota_low fired from an estimate that is out of date")
+				}
+			})
+		}
+	}
+}
+
+func TestExpiredEstimateLeavesExhaustionAlone(t *testing.T) {
+	resetAt := time.Now().Add(time.Hour)
+	bs := New("b")
+	bs.SetQuotaFromPoll(0, 1000, resetAt, time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+
+	if bs.TryRecover() {
+		t.Error("recovered before the reset time")
+	}
+	snap := bs.Snapshot()
+	if snap.QuotaTokensRemaining != -1 || !snap.QuotaExhausted || snap.Status != StatusOffline || !snap.QuotaResetAt.Equal(resetAt) {
+		t.Errorf("remaining = %d, exhausted = %v, status = %s, reset = %v",
+			snap.QuotaTokensRemaining, snap.QuotaExhausted, snap.Status, snap.QuotaResetAt)
+	}
+}

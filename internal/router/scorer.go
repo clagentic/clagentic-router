@@ -8,8 +8,8 @@
 // config to shift routing preference without modifying code.
 //
 // Components (applied in order):
-//  1. Hard blocks: offline, quota exhausted, request won't fit
-//  2. Quota pressure: quadratic decay below 20% remaining
+//  1. Hard blocks: offline, quota exhausted
+//  2. Quota pressure: quadratic decay below 20% remaining, never to 0
 //  3. Rate window pressure: linear penalty above 60% fill; hard block at 95%
 //  4. Status penalties: degraded, recovering, unknown
 //  5. Cost weight: config-driven preference multiplier
@@ -34,27 +34,24 @@ import (
 	"github.com/clagentic/clagentic-router/internal/state"
 )
 
+// minQuotaFactor lies below the factor of the smallest non-zero estimate, so it
+// changes no ranking.
+const minQuotaFactor = 1e-12
+
 // Score returns a routing score for a backend.
-// 0.0 = hard block (offline, quota exhausted, or request won't fit).
+// 0.0 = hard block (offline, quota exhausted, rate window full, no idle slot).
 // >0.0 = usable; higher is better.
 //
 // routingCfg is the global routing config; it carries latency_penalty_threshold_ms
-// and other tunable parameters. Must not be nil.
-func Score(snap state.Snapshot, cfg *config.BackendConfig, routingCfg *config.RoutingConfig, requestTokensEst int) float64 {
+// and other tunable parameters. Must not be nil. No component depends on the
+// request's size: the quota estimate is a scaled share and not a token count.
+func Score(snap state.Snapshot, cfg *config.BackendConfig, routingCfg *config.RoutingConfig, _ int) float64 {
 	// Hard blocks — never route here
 	if snap.Status == state.StatusOffline {
 		return 0.0
 	}
 	if snap.QuotaExhausted {
 		return 0.0
-	}
-
-	// Proactive capacity skip — if we have a remaining estimate and the request
-	// definitely won't fit, don't even try (saves a round-trip that will fail).
-	if snap.QuotaTokensRemaining >= 0 && snap.QuotaTokensTotal > 0 {
-		if int64(requestTokensEst) > snap.QuotaTokensRemaining {
-			return 0.0
-		}
 	}
 
 	score := 1.0
@@ -64,8 +61,9 @@ func Score(snap state.Snapshot, cfg *config.BackendConfig, routingCfg *config.Ro
 	if snap.QuotaTokensRemaining >= 0 && snap.QuotaTokensTotal > 0 {
 		ratio := float64(snap.QuotaTokensRemaining) / float64(snap.QuotaTokensTotal)
 		if ratio < 0.2 {
-			// Quadratic decay: at 20% = score*1.0, at 0% = score*0.0
-			score *= (ratio / 0.2) * (ratio / 0.2)
+			// Quadratic decay from score*1.0 at 20%. The floor keeps an estimate
+			// from refusing a backend; only a reported exhaustion does that.
+			score *= math.Max(minQuotaFactor, (ratio/0.2)*(ratio/0.2))
 		}
 	}
 

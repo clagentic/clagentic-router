@@ -59,12 +59,22 @@ func TestScore_QuotaExhaustedIsZero(t *testing.T) {
 	}
 }
 
-func TestScore_RequestWontFitIsZero(t *testing.T) {
-	snap := healthySnap()
-	snap.QuotaTokensRemaining = 500
-	snap.QuotaTokensTotal = 10000
-	if s := Score(snap, defaultBackendCfg(), defaultRoutingCfg(), 1000); s != 0.0 {
-		t.Errorf("request too large: want 0.0, got %f", s)
+// No estimate and no request size refuses a backend; a lower estimate never
+// scores higher than a higher one.
+func TestScore_EstimateNeverRefuses(t *testing.T) {
+	const total = 1_000_000
+	for _, size := range []int{10, 2 * total} {
+		previous := 0.0
+		for _, remaining := range []int64{0, 1, 500, 45_000, total / 5, total} {
+			snap := healthySnap()
+			snap.LastSuccessAt = time.Time{}
+			snap.QuotaTokensRemaining, snap.QuotaTokensTotal = remaining, total
+			score := Score(snap, defaultBackendCfg(), defaultRoutingCfg(), size)
+			if score <= 0 || score < previous {
+				t.Errorf("size %d, remaining %d: score = %g after %g", size, remaining, score, previous)
+			}
+			previous = score
+		}
 	}
 }
 

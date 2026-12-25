@@ -53,6 +53,13 @@ const (
 // Higher = faster to adapt to recent values. 0.3 gives a ~3-call half-life.
 const latencyEMAlpha = 0.3
 
+// EstimateFallbackTTL bounds what rests on response headers that carried no
+// usable reset. The headers describe per-minute windows.
+const EstimateFallbackTTL = time.Minute
+
+// missedPolls is how many poll intervals a polled reading stays known.
+const missedPolls = 3
+
 // BackendState is the authoritative live state for one backend.
 // All fields are protected by mu.
 type BackendState struct {
@@ -76,6 +83,9 @@ type BackendState struct {
 	// low-quota period. Cleared when quota rises back above the warning threshold,
 	// preventing repeated alerts for the same event (edge-trigger contract).
 	QuotaLowAlerted bool
+	// quotaEstimateEnds is when QuotaTokensRemaining stops being known. It is not
+	// persisted and never affects QuotaExhausted or QuotaResetAt.
+	quotaEstimateEnds time.Time
 
 	// Rate limit (soft limit — requests per time window)
 	RateLimitResetAt    time.Time // zero = unknown
@@ -196,11 +206,14 @@ func New(backendID string) *BackendState {
 	}
 }
 
-// Snapshot returns an immutable copy for reading.
+// Snapshot returns an immutable copy for reading. A quota estimate or a slot
+// reading that is out of date is reported as unknown here, so that every reader
+// sees the same.
 func (s *BackendState) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return Snapshot{
+	now := time.Now()
+	snap := Snapshot{
 		BackendID:                  s.BackendID,
 		Status:                     s.Status,
 		ConsecutiveFailures:        s.ConsecutiveFailures,
@@ -210,7 +223,7 @@ func (s *BackendState) Snapshot() Snapshot {
 		LastErrorRaw:               s.LastErrorRaw,
 		QuotaExhausted:             s.QuotaExhausted,
 		QuotaResetAt:               s.QuotaResetAt,
-		QuotaTokensRemaining:       s.QuotaTokensRemaining,
+		QuotaTokensRemaining:       s.quotaRemainingAt(now),
 		QuotaTokensTotal:           s.QuotaTokensTotal,
 		QuotaLowAlerted:            s.QuotaLowAlerted,
 		RateLimitResetAt:           s.RateLimitResetAt,
@@ -235,6 +248,16 @@ func (s *BackendState) Snapshot() Snapshot {
 		LastRecoveryProbeAt:        s.LastRecoveryProbeAt,
 		UpdatedAt:                  s.UpdatedAt,
 	}
+	return snap
+}
+
+// quotaRemainingAt is the quota estimate as known at now, -1 when unknown.
+// Must be called with lock held.
+func (s *BackendState) quotaRemainingAt(now time.Time) int64 {
+	if !s.quotaEstimateEnds.IsZero() && !now.Before(s.quotaEstimateEnds) {
+		return -1
+	}
+	return s.QuotaTokensRemaining
 }
 
 // RecordSuccess records a successful invocation and transitions the state machine.
@@ -282,16 +305,9 @@ func (s *BackendState) RecordSuccess(promptTokens, completionTokens int, costUSD
 	s.TotalCostUSDEst += costUSD
 	s.SessionCostUSDEst += costUSD
 
-	// Rate window
+	// Rate window. The quota estimate is left alone: it is a scaled share, not a
+	// token count.
 	s.recordWindowCall(now, tokens)
-
-	// Reduce quota estimate if known
-	if s.QuotaTokensRemaining > 0 {
-		s.QuotaTokensRemaining -= tokens
-		if s.QuotaTokensRemaining < 0 {
-			s.QuotaTokensRemaining = 0
-		}
-	}
 
 	s.UpdatedAt = now
 }
@@ -502,6 +518,11 @@ func (s *BackendState) RestoreFromSnapshot(snap Snapshot) {
 	s.QuotaResetAt = snap.QuotaResetAt
 	s.QuotaTokensRemaining = snap.QuotaTokensRemaining
 	s.QuotaTokensTotal = snap.QuotaTokensTotal
+	// The end of the estimate is not saved; the saved reset time stands in.
+	s.quotaEstimateEnds = snap.QuotaResetAt
+	if s.quotaEstimateEnds.IsZero() {
+		s.quotaEstimateEnds = snap.UpdatedAt.Add(EstimateFallbackTTL)
+	}
 	if s.QuotaExhausted {
 		s.Status = StatusOffline // a saved pair that does not fit
 	}
@@ -550,10 +571,11 @@ func (s *BackendState) UpdateRateLimitFromResponse(
 func (s *BackendState) TestAndSetQuotaLow(threshold float64) (firedAlert bool, clearedAlert bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.QuotaTokensTotal <= 0 || s.QuotaTokensRemaining < 0 {
+	remaining := s.quotaRemainingAt(time.Now())
+	if s.QuotaTokensTotal <= 0 || remaining < 0 {
 		return false, false
 	}
-	ratio := float64(s.QuotaTokensRemaining) / float64(s.QuotaTokensTotal)
+	ratio := float64(remaining) / float64(s.QuotaTokensTotal)
 	isLow := ratio < threshold
 	if isLow && !s.QuotaLowAlerted {
 		s.QuotaLowAlerted = true
@@ -566,13 +588,44 @@ func (s *BackendState) TestAndSetQuotaLow(threshold float64) (firedAlert bool, c
 	return false, false
 }
 
-// SetQuotaFromUsage updates the quota fields from an external usage poll (e.g. OpenAI billing API).
+// SetQuotaFromUsage updates the quota fields from one reading of a provider's
+// quota. The estimate is known until resetAt, or for EstimateFallbackTTL when
+// resetAt is zero.
 // remainingUnits and totalUnits are in the same arbitrary units (caller chooses scale).
 // resetAt is the next quota reset time; zero if unknown.
 // If remainingUnits <= 0, the backend is marked quota-exhausted and taken offline.
 func (s *BackendState) SetQuotaFromUsage(remainingUnits, totalUnits int64, resetAt time.Time) {
+	ends := resetAt
+	if ends.IsZero() {
+		ends = time.Now().Add(EstimateFallbackTTL)
+	}
+	s.setQuota(remainingUnits, totalUnits, resetAt, ends)
+}
+
+// SetQuotaFromPoll is SetQuotaFromUsage for a reading polled every interval: the
+// estimate is known until resetAt, but no longer than three intervals.
+func (s *BackendState) SetQuotaFromPoll(remainingUnits, totalUnits int64, resetAt time.Time, interval time.Duration) {
+	ends := time.Now().Add(missedPolls * interval)
+	if !resetAt.IsZero() && resetAt.Before(ends) {
+		ends = resetAt
+	}
+	s.setQuota(remainingUnits, totalUnits, resetAt, ends)
+}
+
+// LimitPolledEstimate applies the poll's limit to an estimate restored from the
+// store, which does not record that a poll made it.
+func (s *BackendState) LimitPolledEstimate(interval time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if limit := time.Now().Add(missedPolls * interval); s.quotaEstimateEnds.After(limit) {
+		s.quotaEstimateEnds = limit
+	}
+}
+
+func (s *BackendState) setQuota(remainingUnits, totalUnits int64, resetAt, ends time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.quotaEstimateEnds = ends
 	s.QuotaTokensRemaining = remainingUnits
 	s.QuotaTokensTotal = totalUnits
 	if !resetAt.IsZero() {

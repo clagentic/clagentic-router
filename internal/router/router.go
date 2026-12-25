@@ -162,6 +162,9 @@ func (r *Router) RegisterUsagePollers(pollers []*backend.UsagePoller) {
 		// Capture loop variable
 		pp := p
 		bid := pp.BackendID
+		if bs := r.getState(bid); bs != nil {
+			bs.LimitPolledEstimate(pp.Interval)
+		}
 		pp.OnUpdate = func(sample backend.UsageSample) {
 			bs := r.getState(bid)
 			if bs == nil {
@@ -172,7 +175,7 @@ func (r *Router) RegisterUsagePollers(pollers []*backend.UsagePoller) {
 			const usdScale = 1_000_000
 			remaining := int64(sample.RemainingUSD * usdScale)
 			total := int64(sample.TotalUSD * usdScale)
-			bs.SetQuotaFromUsage(remaining, total, sample.ResetAt)
+			bs.SetQuotaFromPoll(remaining, total, sample.ResetAt, pp.Interval)
 			if r.store != nil {
 				r.store.SaveState(bs.Snapshot())
 			}
@@ -181,17 +184,7 @@ func (r *Router) RegisterUsagePollers(pollers []*backend.UsagePoller) {
 				"remaining_usd", fmt.Sprintf("%.2f", sample.RemainingUSD),
 				"total_usd", fmt.Sprintf("%.2f", sample.TotalUSD),
 			)
-			// Fire quota_low alert if quota just crossed below the warning threshold
-			// (edge-triggered — same contract as the other alert events).
-			if r.alertHook != nil {
-				if fired, _ := bs.TestAndSetQuotaLow(r.cfg.Routing.QuotaWarningThreshold); fired {
-					r.alertHook(Notification{
-						Event:     "quota_low",
-						BackendID: bid,
-						Snapshot:  bs.Snapshot(),
-					})
-				}
-			}
+			r.alertQuotaLow(bid, bs)
 		}
 		r.usagePollers = append(r.usagePollers, pp)
 	}
@@ -1034,16 +1027,21 @@ func (r *Router) recordSuccess(bid string, resp *backend.Response, latencyMS int
 	if r.store != nil {
 		r.store.SaveState(bs.Snapshot())
 	}
-	// Fire quota_low alert if quota just crossed below the warning threshold
-	// (edge-triggered — fires once per crossing, not on every call while low).
-	if r.alertHook != nil {
-		if fired, _ := bs.TestAndSetQuotaLow(r.cfg.Routing.QuotaWarningThreshold); fired {
-			r.alertHook(Notification{
-				Event:     "quota_low",
-				BackendID: bid,
-				Snapshot:  bs.Snapshot(),
-			})
-		}
+}
+
+// alertQuotaLow fires quota_low when the estimate has just crossed below the
+// warning threshold (edge-triggered, once per crossing). Call it where a new
+// estimate was written: a short-lived one may be unknown by the next request.
+func (r *Router) alertQuotaLow(bid string, bs *state.BackendState) {
+	if r.alertHook == nil {
+		return
+	}
+	if fired, _ := bs.TestAndSetQuotaLow(r.cfg.Routing.QuotaWarningThreshold); fired {
+		r.alertHook(Notification{
+			Event:     "quota_low",
+			BackendID: bid,
+			Snapshot:  bs.Snapshot(),
+		})
 	}
 }
 
@@ -1156,8 +1154,8 @@ func synthesizeRateLimitEventFromHeaders(rl backend.RateLimitInfo) *backend.Rate
 }
 
 // exhaustedResetFallback is how long an exhausted header window with no usable
-// reset keeps its backend offline. The headers describe per-minute windows.
-const exhaustedResetFallback = 60 * time.Second
+// reset keeps its backend offline.
+const exhaustedResetFallback = state.EstimateFallbackTTL
 
 // resetOrFallback returns resetAt, or the fallback time when it is unknown.
 func resetOrFallback(resetAt time.Time) time.Time {
@@ -1249,6 +1247,7 @@ func (r *Router) applyRateLimitEvent(ctx context.Context, bid string, e *backend
 		Utilization:       e.Utilization,
 		LastQuotaSnapshot: snap,
 	})
+	r.alertQuotaLow(bid, bs)
 
 	utilizationLog := "below-threshold"
 	if e.Utilization != nil {
