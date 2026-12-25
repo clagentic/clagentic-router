@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +29,14 @@ type headerRoute struct {
 	r        *Router
 	st       *store.Store
 	headers  map[string]string
+	hold     *heldReplies // non-nil: requests arriving now are held back
+}
+
+// heldReplies keeps requests in flight until release is closed, then answers
+// them with status and no rate-limit headers.
+type heldReplies struct {
+	status           int
+	arrived, release chan struct{}
 }
 
 const headerBackendID = "header-b"
@@ -39,8 +48,17 @@ func newHeaderRoute(t *testing.T, provider config.AdapterType) *headerRoute {
 	h := &headerRoute{provider: provider}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		for k, v := range h.headers {
-			w.Header().Set(k, v)
+		if held := h.hold; held != nil {
+			held.arrived <- struct{}{}
+			<-held.release
+			if held.status != http.StatusOK {
+				w.WriteHeader(held.status)
+				return
+			}
+		} else {
+			for k, v := range h.headers {
+				w.Header().Set(k, v)
+			}
 		}
 		body := `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`
 		if provider == config.AdapterAnthropicAPI {
@@ -106,6 +124,30 @@ func (h *headerRoute) route(t *testing.T, windows map[string]string) {
 	}
 }
 
+// sendHeld puts n requests in flight and returns once all have reached the
+// server. The returned func answers them and waits for Route to finish.
+func (h *headerRoute) sendHeld(n, status int) (answer func()) {
+	held := &heldReplies{status: status, arrived: make(chan struct{}), release: make(chan struct{})}
+	h.hold = held
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// A failure status is the point of some rows; state is asserted instead.
+			_, _, _ = h.r.Route(context.Background(), &backend.Request{
+				Messages: []backend.Message{{Role: "user", Content: "hi"}},
+			}, []string{headerBackendID})
+		}()
+		<-held.arrived
+	}
+	h.hold = nil
+	return func() {
+		close(held.release)
+		wg.Wait()
+	}
+}
+
 // elapse moves the backend's stored quota reset d into the past, standing in
 // for d of wall clock.
 func elapse(bs *state.BackendState, d time.Duration) {
@@ -125,6 +167,8 @@ func TestRoute_ExhaustedWindowComesBack(t *testing.T) {
 		wantReset  bool          // quota_snapshots carries the provider's reset
 		backAfter  time.Duration // 0 = at the next recovery check
 		rounds     int
+		// Requests in flight when the exhaustion arrives, answered after it.
+		inFlight, lateStatus int
 	}{
 		{name: "with reset", wantType: "tokens", wantReset: true, backAfter: 10 * time.Minute,
 			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000", "tokens.reset": "future"}},
@@ -142,6 +186,12 @@ func TestRoute_ExhaustedWindowComesBack(t *testing.T) {
 			windows: map[string]string{"tokens.remaining": "900", "tokens.limit": "1000", "requests.remaining": "0", "requests.limit": "10"}},
 		{name: "what is left rounds down to nothing, without reset", wantType: "tokens", backAfter: exhaustedResetFallback,
 			windows: map[string]string{"tokens.remaining": "1", "tokens.limit": "10000000"}},
+		{name: "a success without headers lands after it", wantType: "tokens", backAfter: exhaustedResetFallback,
+			inFlight: 1, lateStatus: http.StatusOK,
+			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000"}},
+		{name: "soft failures land after it", wantType: "tokens", backAfter: exhaustedResetFallback,
+			inFlight: 3, lateStatus: http.StatusInternalServerError,
+			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000"}},
 	}
 
 	for _, provider := range headerProviders {
@@ -154,7 +204,12 @@ func TestRoute_ExhaustedWindowComesBack(t *testing.T) {
 				}
 
 				for round := range max(1, tc.rounds) {
+					answer := func() {}
+					if tc.inFlight > 0 {
+						answer = h.sendHeld(tc.inFlight, tc.lateStatus)
+					}
 					h.route(t, tc.windows)
+					answer()
 
 					row, ok := h.st.LatestQuotaSnapshot(context.Background(), headerBackendID)
 					if !ok {
@@ -181,11 +236,14 @@ func TestRoute_ExhaustedWindowComesBack(t *testing.T) {
 						if got := bs.Snapshot().Status; got != state.StatusOffline {
 							t.Fatalf("round %d: status before the reset = %s", round, got)
 						}
+						if bid, _ := h.r.selectBest([]string{headerBackendID}, &backend.Request{}); bid != "" {
+							t.Fatalf("round %d: selectable before the reset", round)
+						}
 						elapse(bs, slack)
 					}
 					h.r.passiveProbe()
-					if got := bs.Snapshot().Status; got != state.StatusRecovering {
-						t.Fatalf("round %d: status after the reset = %s", round, got)
+					if got := bs.Snapshot(); got.QuotaExhausted || got.Status != state.StatusRecovering {
+						t.Fatalf("round %d: after the reset: exhausted = %v, status = %s", round, got.QuotaExhausted, got.Status)
 					}
 					if bid, _ := h.r.selectBest([]string{headerBackendID}, &backend.Request{}); bid != headerBackendID {
 						t.Fatalf("round %d: recovered backend not selectable", round)
