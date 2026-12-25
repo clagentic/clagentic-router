@@ -20,8 +20,8 @@ const (
 	ReasonQuotaExhausted Reason = "quota_exhausted"
 	ReasonOffline        Reason = "offline"
 	ReasonLoading        Reason = "loading"
-	ReasonNoIdleSlot     Reason = "no_idle_slot"
 	ReasonRateWindowFull Reason = "rate_window_full"
+	ReasonNoIdleSlot     Reason = "no_idle_slot"
 )
 
 // Availability is whether routing may use a backend, and if not, why.
@@ -46,9 +46,6 @@ func availability(snap state.Snapshot, cfg *config.BackendConfig, strategy strin
 		a.Reason, a.LastErrorType, end = ReasonOffline, snap.LastErrorType, snap.RateLimitResetAt
 	case snap.LocalLoading:
 		a.Reason = ReasonLoading
-	// The ordered strategy queues on a busy server rather than pass it by.
-	case strategy != strategyOrdered && snap.LocalSlotsTotal > 0 && snap.LocalSlotsIdle == 0:
-		a.Reason = ReasonNoIdleSlot
 	// The last 5% of the message window is kept back.
 	case cfg != nil && cfg.RateWindowMaxMessages > 0 &&
 		float64(snap.RateWindowMessages)/float64(cfg.RateWindowMaxMessages) >= 0.95:
@@ -56,6 +53,10 @@ func availability(snap state.Snapshot, cfg *config.BackendConfig, strategy strin
 		if cfg.RateWindowSeconds > 0 && !snap.RateWindowStart.IsZero() {
 			end = snap.RateWindowStart.Add(time.Duration(cfg.RateWindowSeconds) * time.Second)
 		}
+	// Last: alone it does not degrade /health, so it must not hide a reason that
+	// does. The ordered strategy queues on a busy server rather than pass it by.
+	case strategy != strategyOrdered && snap.LocalSlotsTotal > 0 && snap.LocalSlotsIdle == 0:
+		a.Reason = ReasonNoIdleSlot
 	}
 	if end.After(now) {
 		a.Until = end

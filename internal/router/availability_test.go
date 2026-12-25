@@ -46,7 +46,7 @@ func TestAvailability_ReasonAndUntil(t *testing.T) {
 			want: Availability{Reason: ReasonRateWindowFull, Until: ahead}},
 		{name: "window end past", snap: state.Snapshot{RateWindowMessages: 1, RateWindowStart: now.Add(-2 * time.Hour)}, cfg: window,
 			want: Availability{Reason: ReasonRateWindowFull}},
-		{name: "busy and window full, scored", snap: busy, cfg: window, want: Availability{Reason: ReasonNoIdleSlot}},
+		{name: "busy and window full, scored", snap: busy, cfg: window, want: Availability{Reason: ReasonRateWindowFull}},
 		{name: "busy and window full, ordered", snap: busy, cfg: window, strategy: strategyOrdered,
 			want: Availability{Reason: ReasonRateWindowFull}},
 		{name: "busy, ordered", snap: state.Snapshot{LocalSlotsTotal: 2}, strategy: strategyOrdered},

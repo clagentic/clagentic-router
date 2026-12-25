@@ -319,8 +319,8 @@ strategy in force. `/health` and `/doctor` always answer 200.
 | `quota_exhausted` | its quota is reported used up | the quota reset |
 | `offline` | it is offline: repeated failures, an auth, quota or model error, or disabled by hand | the rate-limit reset |
 | `loading` | its llama.cpp server answered 503, still loading the model. Ends with the next good poll, or after three poll intervals without one | never |
-| `no_idle_slot` | its llama.cpp server has no idle slot. **`scored` only**: `ordered` still sends it requests | never |
 | `rate_window_full` | 95% of `rate_window_max_messages` is used | the end of the window; the count is cleared within 30 seconds after it |
+| `no_idle_slot` | its llama.cpp server has no idle slot. **`scored` only**: `ordered` still sends it requests | never |
 
 When several hold, the first in this table is given. A cold Ollama model is not
 `loading`: it is used and only ranked lower.

@@ -500,13 +500,13 @@ func reasonOrNull(a router.Availability) interface{} {
 //
 // overall is "degraded" when routing refuses a backend for anything but a busy
 // local server, when a configured chain has no backend at all, or when a CLI
-// binary is unresolved (HTTP adapters have no binary concept). A backend whose binary never resolved at startup used to be
-// invisible here — /health reported "ok" indefinitely even with 4 of 5
-// configured backends permanently unable to serve a request, because
-// ResolveBinPath's failure was WARN-only startup-log noise with no runtime
-// surface (lr-92ee18 B2). unresolved_binaries names exactly which backends
-// are in that state so an operator does not have to grep the startup log to
-// find out.
+// binary is unresolved (HTTP adapters have no binary concept). A backend whose
+// binary never resolved at startup used to be invisible here — /health reported
+// "ok" indefinitely even with 4 of 5 configured backends permanently unable to
+// serve a request, because ResolveBinPath's failure was WARN-only startup-log
+// noise with no runtime surface (lr-92ee18 B2). unresolved_binaries names
+// exactly which backends are in that state so an operator does not have to grep
+// the startup log to find out.
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 	snaps := h.router.AllSnapshots()
 	unresolved := h.router.UnresolvedBinaryBackends()
