@@ -82,6 +82,9 @@ backends:
   # does not expose a family-alias scheme — use pinned model strings (o4-mini,
   # o3, o3-pro) and update them explicitly when you want to roll forward.
   #
+  # rate_window_max_messages is only in force together with rate_window_seconds;
+  # alone it is ignored with a warning at start.
+  #
   # codex-low:
   #   adapter: codex_cli
   #   model: o4-mini              # pinned; no family alias scheme for Codex models
