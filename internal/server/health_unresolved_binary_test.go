@@ -10,6 +10,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"testing"
 
@@ -24,10 +25,14 @@ import (
 type binaryCheckerStubAdapter struct {
 	id       string
 	resolved bool
+	err      error
 }
 
 func (s *binaryCheckerStubAdapter) ID() string { return s.id }
 func (s *binaryCheckerStubAdapter) Invoke(_ context.Context, _ *backend.Request) (*backend.Response, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
 	return &backend.Response{Content: "stub"}, nil
 }
 func (s *binaryCheckerStubAdapter) Capabilities() backend.Capabilities {
@@ -118,5 +123,67 @@ func TestHealth_AllBinariesResolved_ReportsOK(t *testing.T) {
 	}
 	if len(body.UnresolvedBinaries) != 0 {
 		t.Errorf("unresolved_binaries = %v, want empty", body.UnresolvedBinaries)
+	}
+}
+
+// A missing program and a chain without a backend make /health degraded, but
+// routing refuses neither, so neither is in "refused".
+func TestHealth_DegradedWithoutARefusedBackend(t *testing.T) {
+	cases := []struct {
+		name     string
+		resolved bool
+		chain    []string
+		status   string
+		usable   bool
+	}{
+		{name: "program not found, no request yet", chain: []string{"cli"}, status: "degraded", usable: true},
+		{name: "chain without a backend", resolved: true, chain: []string{"nosuch"}, status: "degraded"},
+		{name: "nothing wrong", resolved: true, chain: []string{"cli"}, status: "ok", usable: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Backends: map[string]*config.BackendConfig{"cli": {Adapter: config.AdapterClaudeCLI}},
+				Chains:   map[string][]string{"c": tc.chain},
+			}
+			stub := &binaryCheckerStubAdapter{id: "cli", resolved: tc.resolved}
+			if !tc.resolved {
+				stub.err = errors.New("program not found")
+			}
+			r := router.New(cfg, map[string]backend.Adapter{"cli": stub}, nil, nil)
+			h := New(":0", "secret", "secret", false, r, nil, "", "", "", "", false, "", "test-rev").httpServer.Handler
+
+			var health struct {
+				Status             string            `json:"status"`
+				Version            string            `json:"version"`
+				Backends           map[string]string `json:"backends"`
+				UnresolvedBinaries []string          `json:"unresolved_binaries"`
+				Refused            []availAnswer     `json:"refused"`
+				Chains             map[string]bool   `json:"chains"`
+			}
+			getJSON(t, h, "/health", &health)
+			if health.Status != tc.status || health.Version != "test-rev" || health.Backends["cli"] != "unknown" {
+				t.Errorf("status = %q, version = %q, backends = %v", health.Status, health.Version, health.Backends)
+			}
+			if health.Refused == nil || len(health.Refused) != 0 {
+				t.Errorf("refused = %+v, want an empty list", health.Refused)
+			}
+			if health.Chains["c"] != tc.usable {
+				t.Errorf("chains = %v, want c=%v", health.Chains, tc.usable)
+			}
+			if got := len(health.UnresolvedBinaries) == 1; got == tc.resolved {
+				t.Errorf("unresolved_binaries = %v", health.UnresolvedBinaries)
+			}
+			if !tc.resolved {
+				var doctor struct {
+					Results []availAnswer `json:"results"`
+				}
+				getJSON(t, h, "/doctor", &doctor)
+				got := doctor.Results[0]
+				if got.Routable == nil || !*got.Routable || got.ProbeStatus != "error" {
+					t.Errorf("/doctor = %+v, want routable beside a failed probe", got)
+				}
+			}
+		})
 	}
 }

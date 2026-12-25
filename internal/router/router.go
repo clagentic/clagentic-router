@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -512,6 +513,8 @@ func (r *Router) Route(ctx context.Context, req *backend.Request, chain []string
 		}
 	}
 
+	r.logRefused(chain, reqID)
+
 	if r.store != nil {
 		for _, bid := range tried {
 			r.store.LogCall(store.CallLogInput{
@@ -785,6 +788,49 @@ func (r *Router) AllSnapshots() map[string]state.Snapshot {
 // the configured strategy.
 func (r *Router) Availability(snap state.Snapshot) Availability {
 	return availability(snap, r.cfg.Backends[snap.BackendID], r.cfg.Routing.Strategy, time.Now())
+}
+
+// ChainsUsable reports for each configured chain whether routing may use one of
+// its backends now, judged on snaps. empty is true when a configured chain
+// resolves to no backend at all.
+func (r *Router) ChainsUsable(snaps map[string]state.Snapshot) (usable map[string]bool, empty bool) {
+	usable = make(map[string]bool, len(r.cfg.Chains))
+	for name, chain := range r.cfg.Chains {
+		ids := r.chainBackends(chain)
+		empty = empty || len(ids) == 0
+		usable[name] = slices.ContainsFunc(ids, func(id string) bool {
+			return r.Availability(snaps[id]).Usable()
+		})
+	}
+	return usable, empty
+}
+
+// chainBackends lists every configured backend of chain once, in chain order.
+func (r *Router) chainBackends(chain []string) []string {
+	var ids []string
+	for _, entry := range chain {
+		for _, id := range r.resolveChainEntry(entry) {
+			if _, ok := r.states[id]; ok && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
+// logRefused names in one line every backend of chain that routing refuses, and
+// why. Reasons only: no error text and nothing of the request.
+func (r *Router) logRefused(chain []string, reqID string) {
+	var refused []string
+	for _, id := range r.chainBackends(chain) {
+		if a := r.Availability(r.getState(id).Snapshot()); !a.Usable() {
+			refused = append(refused, id+"="+string(a.Reason))
+		}
+	}
+	if len(refused) > 0 {
+		slog.Warn("router: chain gave up with refused backends",
+			"refused", strings.Join(refused, " "), "request_id", reqID)
+	}
 }
 
 // ForceReset resets a backend's state to Unknown for re-probing.
