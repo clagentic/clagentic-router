@@ -332,7 +332,7 @@ func (a *CodexCLIAdapter) Invoke(ctx context.Context, req *Request) (*Response, 
 		// the tail text the auth/quota/rate-limit patterns need to match.
 		text := codexClassificationText(stdout.Bytes(), stderr.String())
 		errType, patternID := ClassifyErrorWithPattern(text, exitCode)
-		logger, raw := explainSilentFailure("codex_cli", err, &stdout, &stderr, truncate(text, 500))
+		logger, raw := explainSilentFailure("codex_cli", err, truncate(text, 500))
 		logger.Info("codex_cli invoke failed",
 			"backend", a.id, "exit_code", exitCode, "error_type", errType,
 			"request_id", RequestIDFromCtx(ctx),
@@ -540,14 +540,15 @@ func parseCodexJSONL(ctx context.Context, stdout []byte, stderrLen int, req *Req
 	// 127/124, per its own doc).
 	if text, ok := codexErrorTextFromJSONL(stdout); ok {
 		errType, patternID := ClassifyErrorWithPattern(text, 0)
-		slog.Info("codex_cli invoke failed (zero exit, in-band error)",
+		logger, raw := explainSilentFailure("codex_cli", nil, truncate(text, 500))
+		logger.Info("codex_cli invoke failed (zero exit, in-band error)",
 			"backend", backendID, "error_type", errType,
 			"request_id", RequestIDFromCtx(ctx),
 			"stderr_len", stderrLen, "stdout_len", len(stdout), "matched_pattern_id", patternID)
 		slog.Debug("codex_cli invoke failed (zero exit, in-band error): classified text excerpt",
 			"backend", backendID, "request_id", RequestIDFromCtx(ctx),
 			"classified_text_excerpt", ClassifiedTextExcerpt(text, patternID))
-		return nil, &InvokeError{Type: errType, Raw: truncate(text, 500)}
+		return nil, &InvokeError{Type: errType, Raw: raw}
 	}
 
 	var (

@@ -228,7 +228,7 @@ func (a *CodexSubagentAdapter) Invoke(ctx context.Context, req *Request) (*Respo
 		// ClassifyErrorWithPattern/ClassifiedTextExcerpt saw.
 		combined := stderr.String() + stdout.String()
 		errType, patternID := ClassifyErrorWithPattern(combined, exitCode)
-		logger, raw := explainSilentFailure("codex_subagent", err, &stdout, &stderr, truncate(combined, 500))
+		logger, raw := explainSilentFailure("codex_subagent", err, truncate(combined, 500))
 		logger.Info("codex_subagent invoke failed",
 			"backend", a.id, "exit_code", exitCode, "error_type", errType,
 			"request_id", RequestIDFromCtx(ctx),
@@ -264,7 +264,7 @@ func (a *CodexSubagentAdapter) Invoke(ctx context.Context, req *Request) (*Respo
 		if raw == "" {
 			raw = fmt.Sprintf("codex subagent (claude CLI) terminated: terminal_reason=max_turns num_turns=%d", out.NumTurns)
 		}
-		return nil, &InvokeError{Type: ErrTypeMaxTurns, Raw: truncate(raw, 500)}
+		return nil, &InvokeError{Type: ErrTypeMaxTurns, Raw: reportedFailureRaw("codex_subagent", a.id, ErrTypeMaxTurns, truncate(raw, 500))}
 	}
 
 	if out.Type == "error" || out.Error != "" || out.IsError {
@@ -275,7 +275,8 @@ func (a *CodexSubagentAdapter) Invoke(ctx context.Context, req *Request) (*Respo
 		if raw == "" && len(out.Errors) > 0 {
 			raw = strings.Join(out.Errors, "; ")
 		}
-		return nil, &InvokeError{Type: ClassifyError(raw, 0), Raw: truncate(raw, 500)}
+		errType := ClassifyError(raw, 0)
+		return nil, &InvokeError{Type: errType, Raw: reportedFailureRaw("codex_subagent", a.id, errType, truncate(raw, 500))}
 	}
 
 	content := strings.TrimSpace(out.Result)

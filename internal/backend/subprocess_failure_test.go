@@ -1,4 +1,4 @@
-// A CLI program that fails without writing anything must still say why, in
+// A CLI program that fails without any error text must still say why, in
 // InvokeError.Raw and in the log, without passing on the prompt, the model, the
 // program path or the environment. Every row is driven through the real Invoke
 // of all four CLI adapters.
@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,10 +51,13 @@ func TestCLIAdapters_FailureReason(t *testing.T) {
 		noPATH  bool // the adapter's re-resolution finds no other binary
 		expired bool
 		want    ErrorType
-		// cause follows "<adapter>: no output from the program: " in Raw.
+		// cause follows "<adapter>: no error text from the program: " in Raw.
 		cause string
 		// raw, when set, is the whole Raw instead.
 		raw string
+		// only names the adapters whose output format the row uses; empty
+		// means all four.
+		only string
 	}{
 		{name: "interpreter not runnable", script: "#!" + notRunnable + "\n",
 			want: ErrTypeUnknown, cause: "fork/exec: permission denied"},
@@ -69,10 +73,33 @@ func TestCLIAdapters_FailureReason(t *testing.T) {
 			want: ErrTypeUnknown, raw: "boom\n"},
 		{name: "deadline passed and start fails", script: "#!" + notRunnable + "\n", expired: true,
 			want: ErrTypeTimeout, raw: "context deadline exceeded"},
+		{name: "writes only white space", script: "#!/bin/sh\necho\necho ' ' >&2\nexit 3\n",
+			want: ErrTypeUnknown, cause: "exit status 3"},
+		{name: "stream without error field, blank stderr", only: "claude_cli",
+			script: "#!/bin/sh\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\necho >&2\nexit 3\n",
+			want:   ErrTypeUnknown, cause: "exit status 3"},
+		{name: "blank line after init", only: "claude_cli",
+			script: "#!/bin/sh\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\necho ' '\n",
+			want:   ErrTypeUnknown, cause: "exit status 0"},
+		{name: "error event without text", only: "claude_cli codex_subagent",
+			script: "#!/bin/sh\necho '{\"type\":\"error\"}'\n",
+			want:   ErrTypeUnknown, cause: "exit status 0"},
+		{name: "error result without text", only: "claude_cli codex_subagent",
+			script: "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":true}'\n",
+			want:   ErrTypeUnknown, cause: "exit status 0"},
+		{name: "max turns with blank text", only: "claude_cli codex_subagent",
+			script: "#!/bin/sh\necho '{\"type\":\"result\",\"terminal_reason\":\"max_turns\",\"errors\":[\" \"]}'\n",
+			want:   ErrTypeMaxTurns, cause: "exit status 0"},
+		{name: "blank in-band error", only: "codex_cli",
+			script: "#!/bin/sh\necho '{\"type\":\"error\",\"message\":\" \"}'\n",
+			want:   ErrTypeUnknown, cause: "exit status 0"},
 	}
 
 	for _, row := range rows {
 		for _, a := range adapters {
+			if row.only != "" && !slices.Contains(strings.Fields(row.only), a.name) {
+				continue
+			}
 			t.Run(row.name+"/"+a.name, func(t *testing.T) {
 				dir := filepath.Join(t.TempDir(), marker+"path")
 				if err := os.Mkdir(dir, 0700); err != nil {
@@ -126,7 +153,7 @@ func TestCLIAdapters_FailureReason(t *testing.T) {
 
 				switch {
 				case row.cause != "":
-					want := a.name + ": no output from the program: " + row.cause
+					want := a.name + ": no error text from the program: " + row.cause
 					if ie.Raw != want {
 						t.Errorf("Raw = %q, want %q", ie.Raw, want)
 					}

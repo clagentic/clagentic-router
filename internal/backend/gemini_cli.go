@@ -260,7 +260,7 @@ func (a *GeminiCLIAdapter) Invoke(ctx context.Context, req *Request) (*Response,
 		full := stderr.String() + stdout.String()
 		errType, patternID := ClassifyErrorWithPattern(full, exitCode)
 		resetAt := ParseResetTime(full)
-		logger, raw := explainSilentFailure("gemini_cli", err, &stdout, &stderr, truncate(full, 500))
+		logger, raw := explainSilentFailure("gemini_cli", err, truncate(full, 500))
 		logger.Info("gemini_cli invoke failed",
 			"backend", a.id, "exit_code", exitCode, "error_type", errType, "reset_at", resetAt,
 			"request_id", RequestIDFromCtx(ctx),
