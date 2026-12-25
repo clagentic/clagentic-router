@@ -12,6 +12,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1483,18 +1485,48 @@ func TestEnsureSourceCheckout_ExistingDirNotGit(t *testing.T) {
 	}
 }
 
-// isolateGit keeps git, in the test and in the code under test, off the global
-// and system config and off any repository the environment names.
-func isolateGit(t *testing.T) {
+// repoFiles returns the content of every file below dir, keyed by path.
+func repoFiles(t *testing.T, dir string) map[string]string {
 	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
-	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
-		// Setenv first so the inherited value is restored after the test.
-		t.Setenv(name, "")
-		if err := os.Unsetenv(name); err != nil {
-			t.Fatalf("unset %s: %v", name, err)
+	files := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
 		}
+		content, err := os.ReadFile(path)
+		files[path] = string(content)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	return files
+}
+
+// TestGitTests_InheritedGitDirIsNotTouched runs the git tests of this file in a
+// test process that starts with GIT_DIR naming a repository made here, and
+// requires that repository to be unchanged afterwards.
+func TestGitTests_InheritedGitDirIsNotTouched(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git-invoking test in -short mode")
+	}
+	named := t.TempDir()
+	gitIn(t, named, "init", "-b", "main")
+	commitFile(t, named, "README")
+	before := repoFiles(t, named)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEnsureSourceCheckout_", "-test.v")
+	cmd.Env = append(os.Environ(), "GIT_DIR="+filepath.Join(named, ".git"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Errorf("git tests failed with GIT_DIR set: %v\n%s", err, out)
+	}
+	// Guards against a pattern that matches nothing and so proves nothing.
+	if want := "--- PASS: TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully"; !strings.Contains(string(out), want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+	if !maps.Equal(before, repoFiles(t, named)) {
+		t.Errorf("the repository named by GIT_DIR changed:\n%s", out)
 	}
 }
 
@@ -1531,7 +1563,6 @@ func TestEnsureSourceCheckout_ExistingGitRepo_NoUpstream_FailsLoudly(t *testing.
 	if testing.Short() {
 		t.Skip("skipping git-invoking test in -short mode")
 	}
-	isolateGit(t)
 	dir := t.TempDir()
 	gitIn(t, dir, "init", "-b", "main")
 	commitFile(t, dir, "README")
@@ -1709,7 +1740,6 @@ func TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping git-invoking test in -short mode")
 	}
-	isolateGit(t)
 	root := t.TempDir()
 	repoA := initBareRepo(t, filepath.Join(root, "repo-a.git"))
 	seedBareRepo(t, repoA)
