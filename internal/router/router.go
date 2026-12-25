@@ -195,6 +195,9 @@ func (r *Router) RegisterUsagePollers(pollers []*backend.UsagePoller) {
 // Call before Start.
 func (r *Router) RegisterLlamaCppPoller(p *backend.LlamaCppPoller) {
 	bid := p.BackendID
+	if bs := r.getState(bid); bs != nil {
+		bs.SetSlotPollInterval(p.Interval)
+	}
 	p.OnUpdate = func(snap backend.LlamaCppCapacity) {
 		bs := r.getState(bid)
 		if bs == nil {

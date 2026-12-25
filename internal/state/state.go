@@ -86,6 +86,8 @@ type BackendState struct {
 	// quotaEstimateEnds is when QuotaTokensRemaining stops being known. It is not
 	// persisted and never affects QuotaExhausted or QuotaResetAt.
 	quotaEstimateEnds time.Time
+	// localReadingTTL is how long a capacity reading stays known. 0 = no limit.
+	localReadingTTL time.Duration
 
 	// Rate limit (soft limit — requests per time window)
 	RateLimitResetAt    time.Time // zero = unknown
@@ -247,6 +249,11 @@ func (s *BackendState) Snapshot() Snapshot {
 		LastQuotaSnapshot:          s.LastQuotaSnapshot,
 		LastRecoveryProbeAt:        s.LastRecoveryProbeAt,
 		UpdatedAt:                  s.UpdatedAt,
+	}
+	if s.localReadingTTL > 0 && now.Sub(s.LocalCapacityUpdatedAt) >= s.localReadingTTL {
+		snap.LocalSlotsIdle, snap.LocalSlotsTotal = 0, 0
+		snap.LocalVRAMHeadroomPct, snap.LocalModelHot = -1, false
+		snap.LocalCapacityUpdatedAt = time.Time{}
 	}
 	return snap
 }
@@ -681,6 +688,14 @@ func (s *BackendState) SetLocalCapacity(slotsIdle, slotsTotal int, vramHeadroomP
 	s.LocalVRAMHeadroomPct = vramHeadroomPct
 	s.LocalModelHot = modelHot
 	s.LocalCapacityUpdatedAt = time.Now().UTC()
+}
+
+// SetSlotPollInterval makes a capacity reading unknown once three polls of this
+// interval have brought no newer one.
+func (s *BackendState) SetSlotPollInterval(interval time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.localReadingTTL = missedPolls * interval
 }
 
 // UpdateRateWindow checks if the rate window has expired and resets if so.

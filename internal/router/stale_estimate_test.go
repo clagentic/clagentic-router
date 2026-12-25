@@ -163,6 +163,21 @@ func TestUsagePollerEstimate_UnknownAfterThreeMissedPolls(t *testing.T) {
 	}
 }
 
+func TestRoute_SlotReadingExpires(t *testing.T) {
+	r := scoredRouter(func() *backend.Response { return &backend.Response{Content: "ok"} })
+	p := backend.NewLlamaCppPoller("b", "http://unused.invalid", 100*time.Millisecond, nil)
+	r.RegisterLlamaCppPoller(p)
+	p.OnUpdate(backend.LlamaCppCapacity{SlotsIdle: 0, TotalSlots: 2, Healthy: true})
+
+	if _, _, err := r.Route(context.Background(), testReq(), []string{"b"}); err == nil {
+		t.Fatal("a current reading with no idle slot must refuse the backend")
+	}
+	time.Sleep(350 * time.Millisecond)
+	if _, _, err := r.Route(context.Background(), testReq(), []string{"b"}); err != nil {
+		t.Fatalf("after three missed polls: %v", err)
+	}
+}
+
 // One refusal of a request for its size must not keep small ones away.
 func TestRoute_SmallRequestAfterSizeRefusal(t *testing.T) {
 	r := newMultiRouter(map[string]func(context.Context, *backend.Request) (*backend.Response, error){
