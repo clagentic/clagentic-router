@@ -499,17 +499,22 @@ func (s *BackendState) RestoreFromSnapshot(snap Snapshot) {
 // UpdateRateLimitFromResponse stores rate-limit header data harvested from a
 // provider response. Called by the router after every successful Invoke.
 // Parameters are passed individually to avoid an import cycle (state must not
-// import backend).
+// import backend). A negative remaining count means the response did not report
+// that window: its count and reset time are left as they are.
 func (s *BackendState) UpdateRateLimitFromResponse(
 	tokensRemaining, requestsRemaining int64,
 	tokensResetAt, requestsResetAt time.Time,
 ) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.RateLimitTokensRemaining = tokensRemaining
-	s.RateLimitTokensResetAt = tokensResetAt
-	s.RateLimitRequestsRemaining = requestsRemaining
-	s.RateLimitRequestsResetAt = requestsResetAt
+	if tokensRemaining >= 0 {
+		s.RateLimitTokensRemaining = tokensRemaining
+		s.RateLimitTokensResetAt = tokensResetAt
+	}
+	if requestsRemaining >= 0 {
+		s.RateLimitRequestsRemaining = requestsRemaining
+		s.RateLimitRequestsResetAt = requestsResetAt
+	}
 	s.UpdatedAt = time.Now().UTC()
 }
 

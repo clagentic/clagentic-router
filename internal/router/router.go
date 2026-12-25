@@ -1020,13 +1020,16 @@ func (r *Router) recordSuccess(bid string, resp *backend.Response, latencyMS int
 	)
 	// Harvest rate-limit header data from the response (fields are zero-value when
 	// the adapter did not populate them, e.g. CLI adapters).
-	if resp.RateLimitInfo.TokensRemainingKnown() || resp.RateLimitInfo.RequestsRemainingKnown() {
-		bs.UpdateRateLimitFromResponse(
-			resp.RateLimitInfo.TokensRemaining,
-			resp.RateLimitInfo.RequestsRemaining,
-			resp.RateLimitInfo.TokensResetAt,
-			resp.RateLimitInfo.RequestsResetAt,
-		)
+	if rl := resp.RateLimitInfo; rl.TokensRemainingKnown() || rl.RequestsRemainingKnown() {
+		// -1 tells state to keep a window this response did not report.
+		tokens, requests := int64(-1), int64(-1)
+		if rl.TokensRemainingKnown() {
+			tokens = rl.TokensRemaining
+		}
+		if rl.RequestsRemainingKnown() {
+			requests = rl.RequestsRemaining
+		}
+		bs.UpdateRateLimitFromResponse(tokens, requests, rl.TokensResetAt, rl.RequestsResetAt)
 	}
 	if r.store != nil {
 		r.store.SaveState(bs.Snapshot())
