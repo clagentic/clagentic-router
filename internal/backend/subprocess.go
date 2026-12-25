@@ -4,7 +4,12 @@ package backend
 
 import (
 	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
 	"os/exec"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -35,4 +40,57 @@ func newBoundedCommand(ctx context.Context, bin string, args ...string) *exec.Cm
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.WaitDelay = SubprocessWaitDelay
 	return cmd
+}
+
+// explainSilentFailure returns the logger and the InvokeError.Raw text for a
+// failed run. When the text the failure was classified from is blank, whether
+// or not the program wrote anything, both carry the cause instead; otherwise
+// they are the default logger and classified.
+//
+// The cause is for people and must never be classified: "permission denied"
+// from a program that did not start would read as an auth failure.
+func explainSilentFailure(adapter string, err error, classified string) (*slog.Logger, string) {
+	if strings.TrimSpace(classified) != "" {
+		return slog.Default(), classified
+	}
+	reason := adapter + ": no error text from the program: " + subprocessCause(err)
+	return slog.With("reason", reason), reason
+}
+
+// reportedFailureRaw is explainSilentFailure for a program that ended with
+// status 0 and reported a failure in its output, on the paths that log nothing
+// themselves: a blank report gets the cause and a log line.
+func reportedFailureRaw(adapter, backendID string, errType ErrorType, reported string) string {
+	logger, raw := explainSilentFailure(adapter, nil, reported)
+	if raw != reported {
+		logger.Info(adapter+" invoke failed", "backend", backendID, "error_type", errType)
+	}
+	return raw
+}
+
+// subprocessCause names why a run failed; a nil err is a run that ended with
+// status 0. It is built only from the exit state, the system's error and fixed
+// sentinel errors, never from err.Error(), which carries the program path.
+func subprocessCause(err error) string {
+	if err == nil {
+		return "exit status 0"
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.String()
+	}
+	var path *fs.PathError
+	if errors.As(err, &path) {
+		return path.Op + ": " + path.Err.Error()
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	for _, known := range []error{exec.ErrNotFound, exec.ErrWaitDelay, context.Canceled} {
+		if errors.Is(err, known) {
+			return known.Error()
+		}
+	}
+	return "unrecognised error"
 }

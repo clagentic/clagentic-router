@@ -163,9 +163,7 @@ func TestGeminiCLI_NonZeroExit(t *testing.T) {
 		"printf 'rate limit exceeded\\n' >&2\n" +
 		"exit 1\n"
 	binPath := filepath.Join(dir, "gemini")
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 
 	adapter := NewGeminiCLIAdapter("test", "gemini-2.5-flash", binPath)
 	req := &Request{Messages: []Message{{Role: "user", Content: "hi"}}}
@@ -207,9 +205,7 @@ func TestGeminiCLI_SystemPromptPrepended(t *testing.T) {
 		"done\n" +
 		"printf '%s' " + shellQuote(string(payload)) + "\n"
 	binPath := filepath.Join(dir, "gemini")
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 
 	adapter := NewGeminiCLIAdapter("test", "gemini-2.5-flash", binPath)
 	req := &Request{Messages: []Message{

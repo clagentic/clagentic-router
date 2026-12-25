@@ -9,8 +9,11 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -298,9 +301,9 @@ func TestSystemctlRestartArgs(t *testing.T) {
 
 // TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart verifies
 // runUpdate's switch actually routes "systemd-user" to the user-scope restart
-// path (lr-574334 A1). This host's test environment has no reachable
-// `systemctl --user` session, so the real systemctl invocation is expected to
-// fail — the assertion here is that it fails with a systemctl error naming
+// path (lr-574334 A1). The unit name is random, so no host has that unit: the
+// real systemctl invocation fails everywhere and never restarts an installed
+// service — the assertion here is that it fails with a systemctl error naming
 // "--user", not the config-validation "unknown value" error a config typo
 // would produce, and not a silent no-op the way "none" would behave.
 func TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart(t *testing.T) {
@@ -322,6 +325,7 @@ func TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart(t *testi
 	deploy := config.DeployConfig{
 		SourceDir:      repoRoot,
 		InstallPath:    installPath,
+		ServiceName:    "clagentic-router-test-" + rand.Text(),
 		ServiceManager: "systemd-user",
 	}
 
@@ -334,13 +338,12 @@ func TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart(t *testi
 	err = runUpdate(deploy, devNull)
 	// The build+install steps must have succeeded (binary lands at
 	// installPath) regardless of whether the restart itself succeeds in this
-	// sandboxed test environment — install must never be gated on restart.
+	// test — install must never be gated on restart.
 	if _, statErr := os.Stat(installPath); statErr != nil {
 		t.Errorf("expected installed binary at %s even if restart fails, stat err: %v", installPath, statErr)
 	}
-	// This host's test environment has no reachable `systemctl --user`
-	// session (guarded by the t.Skip above only when systemctl itself is
-	// entirely absent from PATH), so the restart is expected to fail here —
+	// No host has the unit (the t.Skip above covers only systemctl being
+	// entirely absent from PATH), so the restart must fail —
 	// runUpdate must return a non-nil error, and that error must name the
 	// "--user" restart invocation it actually attempted. Asserting only
 	// "IF err != nil THEN it names --user" (the prior form of this check) is
@@ -349,9 +352,8 @@ func TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart(t *testi
 	// dispatching a system-scope restart that happened to succeed — neither
 	// of which this test is allowed to let pass silently.
 	if err == nil {
-		t.Fatalf("runUpdate with service_manager=systemd-user: want a restart error in this sandboxed " +
-			"test environment (no systemctl --user session reachable), got nil — the user-scope restart " +
-			"dispatch may not have run at all")
+		t.Fatalf("runUpdate with service_manager=systemd-user: want a restart error for a unit no " +
+			"host has, got nil — the user-scope restart dispatch may not have run at all")
 	}
 	if !strings.Contains(err.Error(), "--user") {
 		t.Errorf("runUpdate with service_manager=systemd-user error = %q, want it to name the --user restart invocation it attempted", err.Error())
@@ -1483,21 +1485,87 @@ func TestEnsureSourceCheckout_ExistingDirNotGit(t *testing.T) {
 	}
 }
 
+// repoFiles returns the content of every file below dir, keyed by path.
+func repoFiles(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		content, err := os.ReadFile(path)
+		files[path] = string(content)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	return files
+}
+
+// TestGitTests_InheritedGitDirIsNotTouched runs the git tests of this file in a
+// test process that starts with GIT_DIR naming a repository made here, and
+// requires that repository to be unchanged afterwards.
+func TestGitTests_InheritedGitDirIsNotTouched(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git-invoking test in -short mode")
+	}
+	named := t.TempDir()
+	gitIn(t, named, "init", "-b", "main")
+	commitFile(t, named, "README")
+	before := repoFiles(t, named)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEnsureSourceCheckout_", "-test.v")
+	cmd.Env = append(os.Environ(), "GIT_DIR="+filepath.Join(named, ".git"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Errorf("git tests failed with GIT_DIR set: %v\n%s", err, out)
+	}
+	// Guards against a pattern that matches nothing and so proves nothing.
+	if want := "--- PASS: TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully"; !strings.Contains(string(out), want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+	if !maps.Equal(before, repoFiles(t, named)) {
+		t.Errorf("the repository named by GIT_DIR changed:\n%s", out)
+	}
+}
+
+// gitIn runs git in dir and returns its trimmed output.
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// commitFile commits one new file in the repository at dir, under an identity
+// set for that repository only.
+func commitFile(t *testing.T, dir, name string) {
+	t.Helper()
+	gitIn(t, dir, "config", "user.email", "test@example.com")
+	gitIn(t, dir, "config", "user.name", "test")
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	gitIn(t, dir, "add", name)
+	gitIn(t, dir, "commit", "-m", name)
+}
+
 // TestEnsureSourceCheckout_ExistingGitRepo_NoUpstream_FailsLoudly verifies
 // the present + already-a-git-repo branch runs `git pull --ff-only` rather
-// than cloning — using this repo's own checkout (read-only: git pull
-// --ff-only against a checkout with no upstream tracking branch configured
-// is expected to error, which is itself the correct, loud failure mode for
-// a local dev checkout, not a false "success").
+// than cloning, and that a checkout with no upstream is an error naming the
+// failed pull, not a false "success".
 func TestEnsureSourceCheckout_ExistingGitRepo_NoUpstream_FailsLoudly(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping git-invoking test in -short mode")
 	}
-	repoRoot, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd: %v", err)
-	}
-	repoRoot = filepath.Dir(filepath.Dir(repoRoot)) // cmd/clagentic-router -> repo root
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-b", "main")
+	commitFile(t, dir, "README")
 
 	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
@@ -1505,11 +1573,13 @@ func TestEnsureSourceCheckout_ExistingGitRepo_NoUpstream_FailsLoudly(t *testing.
 	}
 	defer devNull.Close()
 
-	// This checkout's current branch may or may not have an upstream in the
-	// test environment; either a clean pull or a "no upstream" error is
-	// consistent with "never silently merges/resets" — only assert it never
-	// panics and returns some definite outcome (err or nil), not a specific one.
-	_ = ensureSourceCheckout(repoRoot, "", devNull)
+	err = ensureSourceCheckout(dir, "", devNull)
+	if err == nil {
+		t.Fatal("expected the pull to fail for a checkout with no upstream, got nil")
+	}
+	if want := "git pull --ff-only in " + dir + " failed"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q does not name the failed pull (%q)", err.Error(), want)
+	}
 }
 
 // TestCheckGoToolchain_FoundOnPath verifies checkGoToolchain succeeds when
@@ -1665,7 +1735,7 @@ func TestEnsureSourceCheckout_OriginMismatch_FailsWithBothURLs(t *testing.T) {
 
 // TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully verifies the
 // non-mismatch case still works end-to-end: same repo_url as origin pulls
-// cleanly with no error.
+// cleanly and the checkout ends at the commit origin is ahead by.
 func TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping git-invoking test in -short mode")
@@ -1684,9 +1754,18 @@ func TestEnsureSourceCheckout_OriginMatches_PullsSuccessfully(t *testing.T) {
 	if err := gitClone(repoA, checkout); err != nil {
 		t.Fatalf("gitClone(repoA): %v", err)
 	}
+	ahead := filepath.Join(root, "ahead")
+	if err := gitClone(repoA, ahead); err != nil {
+		t.Fatalf("gitClone(repoA) again: %v", err)
+	}
+	commitFile(t, ahead, "NEXT")
+	gitIn(t, ahead, "push", "origin", "HEAD:refs/heads/main")
 
 	if err := ensureSourceCheckout(checkout, repoA, devNull); err != nil {
 		t.Fatalf("ensureSourceCheckout with matching repo_url: %v", err)
+	}
+	if got, want := gitIn(t, checkout, "rev-parse", "HEAD"), gitIn(t, ahead, "rev-parse", "HEAD"); got != want {
+		t.Errorf("checkout HEAD = %s, want origin's %s", got, want)
 	}
 }
 

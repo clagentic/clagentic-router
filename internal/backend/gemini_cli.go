@@ -233,7 +233,11 @@ func (a *GeminiCLIAdapter) Invoke(ctx context.Context, req *Request) (*Response,
 		if strings.Contains(err.Error(), "no such file") {
 			bin = a.refreshBin()
 			if bin == "" {
-				return nil, &InvokeError{Type: ErrTypeNotFound, Raw: "gemini binary not found"}
+				raw := "gemini binary not found: " + subprocessCause(err)
+				slog.Info("gemini_cli invoke failed",
+					"backend", a.id, "error_type", ErrTypeNotFound, "reason", raw,
+					"request_id", RequestIDFromCtx(ctx))
+				return nil, &InvokeError{Type: ErrTypeNotFound, Raw: raw}
 			}
 		}
 		if exitCode == 0 {
@@ -256,14 +260,15 @@ func (a *GeminiCLIAdapter) Invoke(ctx context.Context, req *Request) (*Response,
 		full := stderr.String() + stdout.String()
 		errType, patternID := ClassifyErrorWithPattern(full, exitCode)
 		resetAt := ParseResetTime(full)
-		slog.Info("gemini_cli invoke failed",
+		logger, raw := explainSilentFailure("gemini_cli", err, truncate(full, 500))
+		logger.Info("gemini_cli invoke failed",
 			"backend", a.id, "exit_code", exitCode, "error_type", errType, "reset_at", resetAt,
 			"request_id", RequestIDFromCtx(ctx),
 			"stderr_len", stderr.Len(), "stdout_len", stdout.Len(), "matched_pattern_id", patternID)
 		slog.Debug("gemini_cli invoke failed: classified text excerpt",
 			"backend", a.id, "request_id", RequestIDFromCtx(ctx),
 			"classified_text_excerpt", ClassifiedTextExcerpt(full, patternID))
-		return nil, &InvokeError{Type: errType, Raw: truncate(full, 500)}
+		return nil, &InvokeError{Type: errType, Raw: raw}
 	}
 
 	// Parse JSON output.

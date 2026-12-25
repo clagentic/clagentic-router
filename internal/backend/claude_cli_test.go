@@ -918,9 +918,7 @@ func TestClaudeCLI_Invoke_BedrockEnvSurvivesFilter(t *testing.T) {
 		"env > " + envFile + "\n" +
 		"printf '%s' " + shellQuote(string(claudeSuccess())) + "\n"
 	binPath := filepath.Join(dir, "claude")
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake claude bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 
 	adapter := NewClaudeCLIAdapter("test", "", binPath, "", ThinkingOff, 0)
 	req := &Request{Messages: []Message{{Role: "user", Content: "ping"}}}
