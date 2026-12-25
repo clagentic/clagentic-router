@@ -68,8 +68,8 @@ LOG_LEVEL=debug CLAGENTIC_ROUTER_TOKEN=test ./scripts/smoke-test.sh
 | Check | Expected |
 |---|---|
 | `GET /version` | JSON with `version` field |
-| `GET /health` | JSON with `status` field |
-| `GET /doctor` | JSON with `results` array (one entry per backend) |
+| `GET /health` | JSON with `status`, `refused` (array) and `chains` (object) fields |
+| `GET /doctor` | JSON with `results` array (one entry per backend, each with `routable`) |
 | `GET /quota` | JSON object keyed by backend ID; each value has `status`, `quota_exhausted`, etc. |
 | `GET /v1/models` | OpenAI list object `{"object":"list","data":[...]}` |
 | `GET /metrics` | Prometheus text; metrics prefixed `router_backend_*` |
