@@ -535,6 +535,11 @@ func (s *BackendState) RestoreFromSnapshot(snap Snapshot) {
 	if s.quotaEstimateEnds.IsZero() {
 		s.quotaEstimateEnds = snap.UpdatedAt.Add(EstimateFallbackTTL)
 	}
+	// No probe calls a backend with a wrong model setting, so a start gives it
+	// one request, in case the setting was corrected.
+	if s.Status == StatusOffline && s.LastErrorType == ErrTypeModelConfig {
+		s.Status, s.ConsecutiveFailures = StatusUnknown, 0
+	}
 	if s.QuotaExhausted {
 		s.Status = StatusOffline // a saved pair that does not fit
 	}

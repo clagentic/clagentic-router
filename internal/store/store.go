@@ -7,6 +7,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -196,7 +197,10 @@ func (s *Store) SaveState(snap state.Snapshot) {
 	}
 }
 
-// LoadState loads a backend's persisted state. Returns error if not found.
+// ErrNotFound is LoadState's error for a backend without a saved state.
+var ErrNotFound = errors.New("not found")
+
+// LoadState loads a backend's persisted state.
 func (s *Store) LoadState(backendID string) (state.Snapshot, error) {
 	row := s.db.QueryRow(`
 		SELECT status, consecutive_failures,
@@ -227,7 +231,7 @@ func (s *Store) LoadState(backendID string) (state.Snapshot, error) {
 		&updatedAt,
 	)
 	if err == sql.ErrNoRows {
-		return snap, fmt.Errorf("not found")
+		return snap, ErrNotFound
 	}
 	if err != nil {
 		return snap, fmt.Errorf("store: load_state %s: %w", backendID, err)
