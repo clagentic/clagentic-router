@@ -265,13 +265,13 @@ func (a *OpenAIAPIAdapter) Invoke(ctx context.Context, req *Request) (*Response,
 		"tool_uses", len(toolUses), "finish_reason", out.Choices[0].FinishReason, "request_id", RequestIDFromCtx(ctx))
 
 	rl := RateLimitInfo{
-		TokensRemaining:   parseIntHeader(resp.Header, "x-ratelimit-remaining-tokens"),
-		TokensLimit:       parseIntHeader(resp.Header, "x-ratelimit-limit-tokens"),
-		TokensResetAt:     parseDurationResetHeader(resp.Header, "x-ratelimit-reset-tokens"),
-		RequestsRemaining: parseIntHeader(resp.Header, "x-ratelimit-remaining-requests"),
-		RequestsLimit:     parseIntHeader(resp.Header, "x-ratelimit-limit-requests"),
-		RequestsResetAt:   parseDurationResetHeader(resp.Header, "x-ratelimit-reset-requests"),
+		TokensResetAt:   parseDurationResetHeader(resp.Header, "x-ratelimit-reset-tokens"),
+		RequestsResetAt: parseDurationResetHeader(resp.Header, "x-ratelimit-reset-requests"),
 	}
+	rl.TokensRemaining, rl.TokensRemainingSet = parseIntHeader(resp.Header, "x-ratelimit-remaining-tokens")
+	rl.TokensLimit, _ = parseIntHeader(resp.Header, "x-ratelimit-limit-tokens")
+	rl.RequestsRemaining, rl.RequestsRemainingSet = parseIntHeader(resp.Header, "x-ratelimit-remaining-requests")
+	rl.RequestsLimit, _ = parseIntHeader(resp.Header, "x-ratelimit-limit-requests")
 
 	return &Response{
 		Content:             text,

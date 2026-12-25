@@ -251,12 +251,19 @@ func (s *BackendState) RecordSuccess(promptTokens, completionTokens int, costUSD
 	s.LastErrorType = ""
 	s.LastErrorRaw = ""
 
-	// Advance state machine
-	switch s.Status {
-	case StatusUnknown, StatusDegraded, StatusRecovering:
-		s.Status = StatusHealthy
-	case StatusOffline:
-		s.Status = StatusRecovering // one success from offline → recovering, not healthy
+	// Advance state machine. While the quota reset is still ahead, a success
+	// started before the exhaustion was known and changes neither it nor the
+	// status. With no reset ahead it shows the quota is usable again.
+	if !s.QuotaExhausted || !s.QuotaResetAt.After(now) {
+		if s.QuotaExhausted {
+			s.clearExhaustion()
+		}
+		switch s.Status {
+		case StatusUnknown, StatusDegraded, StatusRecovering:
+			s.Status = StatusHealthy
+		case StatusOffline:
+			s.Status = StatusRecovering // one success from offline → recovering, not healthy
+		}
 	}
 
 	// Latency EMA — seed with first sample, then smooth
@@ -329,8 +336,10 @@ func (s *BackendState) RecordFailure(errType ErrorType, errRaw string, resetAt t
 			s.Status = StatusDegraded
 		}
 	default:
-		// Soft failure — advance through thresholds
+		// Soft failure — advance through thresholds. An exhausted backend is
+		// already offline and must not move back to degraded.
 		switch {
+		case s.QuotaExhausted:
 		case s.ConsecutiveFailures >= offlineThreshold:
 			s.Status = StatusOffline
 		case s.ConsecutiveFailures >= degradedThreshold:
@@ -345,6 +354,10 @@ func (s *BackendState) RecordFailure(errType ErrorType, errRaw string, resetAt t
 // TryRecover checks if a quota/rate-limit reset time has passed and transitions
 // to StatusRecovering if so. Called by the background probe loop.
 // Returns true if the backend should be probed.
+//
+// Looking at offline backends only is enough because QuotaExhausted implies
+// StatusOffline until the exhaustion is cleared. Every method that sets or
+// clears either one keeps that rule.
 func (s *BackendState) TryRecover() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -357,17 +370,15 @@ func (s *BackendState) TryRecover() bool {
 
 	// Quota reset
 	if s.QuotaExhausted && !s.QuotaResetAt.IsZero() && now.After(s.QuotaResetAt) {
-		s.QuotaExhausted = false
-		s.QuotaResetAt = time.Time{}
-		s.QuotaTokensRemaining = -1
+		s.clearExhaustion()
 		s.Status = StatusRecovering
 		s.ConsecutiveFailures = 0
 		s.UpdatedAt = now
 		return true
 	}
 
-	// Rate limit window reset
-	if !s.RateLimitResetAt.IsZero() && now.After(s.RateLimitResetAt) {
+	// Rate limit window reset. It says nothing about an exhausted quota.
+	if !s.QuotaExhausted && !s.RateLimitResetAt.IsZero() && now.After(s.RateLimitResetAt) {
 		s.RateLimitResetAt = time.Time{}
 		s.RateWindowMessages = 0
 		s.RateWindowTokensEst = 0
@@ -451,6 +462,14 @@ func (s *BackendState) ForceReset() {
 	s.UpdatedAt = time.Now().UTC()
 }
 
+// clearExhaustion ends a quota exhaustion; the caller moves the status off
+// offline. Must be called with lock held.
+func (s *BackendState) clearExhaustion() {
+	s.QuotaExhausted = false
+	s.QuotaResetAt = time.Time{}
+	s.QuotaTokensRemaining = -1
+}
+
 // ResetRateWindow resets the rate window counters. Called when the window expires.
 func (s *BackendState) resetRateWindow(now time.Time) {
 	s.RateWindowMessages = 0
@@ -483,6 +502,9 @@ func (s *BackendState) RestoreFromSnapshot(snap Snapshot) {
 	s.QuotaResetAt = snap.QuotaResetAt
 	s.QuotaTokensRemaining = snap.QuotaTokensRemaining
 	s.QuotaTokensTotal = snap.QuotaTokensTotal
+	if s.QuotaExhausted {
+		s.Status = StatusOffline // a saved pair that does not fit
+	}
 	s.RateLimitResetAt = snap.RateLimitResetAt
 	s.RateWindowMessages = snap.RateWindowMessages
 	s.RateWindowTokensEst = snap.RateWindowTokensEst
@@ -499,17 +521,22 @@ func (s *BackendState) RestoreFromSnapshot(snap Snapshot) {
 // UpdateRateLimitFromResponse stores rate-limit header data harvested from a
 // provider response. Called by the router after every successful Invoke.
 // Parameters are passed individually to avoid an import cycle (state must not
-// import backend).
+// import backend). A negative remaining count means the response did not report
+// that window: its count and reset time are left as they are.
 func (s *BackendState) UpdateRateLimitFromResponse(
 	tokensRemaining, requestsRemaining int64,
 	tokensResetAt, requestsResetAt time.Time,
 ) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.RateLimitTokensRemaining = tokensRemaining
-	s.RateLimitTokensResetAt = tokensResetAt
-	s.RateLimitRequestsRemaining = requestsRemaining
-	s.RateLimitRequestsResetAt = requestsResetAt
+	if tokensRemaining >= 0 {
+		s.RateLimitTokensRemaining = tokensRemaining
+		s.RateLimitTokensResetAt = tokensResetAt
+	}
+	if requestsRemaining >= 0 {
+		s.RateLimitRequestsRemaining = requestsRemaining
+		s.RateLimitRequestsResetAt = requestsResetAt
+	}
 	s.UpdatedAt = time.Now().UTC()
 }
 

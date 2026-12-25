@@ -31,7 +31,7 @@ func TestUpdateRateLimitFromResponse(t *testing.T) {
 }
 
 func TestUpdateRateLimitFromResponse_ZeroValues(t *testing.T) {
-	// Zero-value call should still update fields to zero (headers were absent).
+	// A reported 0 overwrites the earlier values; a negative count would keep them.
 	bs := New("test-backend")
 	// Pre-populate to verify they get overwritten to zero
 	bs.UpdateRateLimitFromResponse(5000, 20, time.Now().Add(time.Minute), time.Now().Add(time.Minute))

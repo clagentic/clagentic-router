@@ -36,6 +36,21 @@ type QuotaSnapshot struct {
 	ObservedAt    time.Time `json:"observed_at"`
 }
 
+// quotaUnitScale is the total a utilization is scaled to, so it maps directly
+// into the scorer's QuotaTokensRemaining/Total fields.
+const quotaUnitScale = 1_000_000
+
+func remainingQuotaUnits(utilization float64) int64 {
+	return max(0, int64((1.0-utilization)*quotaUnitScale))
+}
+
+// UtilizationExhaustsQuota reports whether a rate-limit event carrying this
+// utilization takes the backend offline as quota-exhausted. It is true below
+// 1.0 too, when what is left rounds down to no unit.
+func UtilizationExhaustsQuota(utilization float64) bool {
+	return remainingQuotaUnits(utilization) == 0
+}
+
 // UpdateFromRateLimitEvent applies rate_limit_event data to the backend state.
 //
 // When utilization is present (status=allowed_warning or rejected):
@@ -48,14 +63,7 @@ type QuotaSnapshot struct {
 // In both cases, stores LastQuotaSnapshot for the /v1/capacity endpoint.
 func (s *BackendState) UpdateFromRateLimitEvent(e RateLimitEventData) {
 	if e.Utilization != nil {
-		// Scale utilization to token-equivalent units: remaining = (1-u)*1e6, total = 1e6.
-		// This maps directly into the scorer's QuotaTokensRemaining/Total fields.
-		const scale = 1_000_000
-		remaining := int64((1.0 - *e.Utilization) * scale)
-		if remaining < 0 {
-			remaining = 0
-		}
-		s.SetQuotaFromUsage(remaining, scale, e.ResetsAt)
+		s.SetQuotaFromUsage(remainingQuotaUnits(*e.Utilization), quotaUnitScale, e.ResetsAt)
 	} else {
 		// Utilization absent means we are below the threshold — quota is OK.
 		// Clear QuotaLowAlerted so a future crossing will fire a fresh alert.

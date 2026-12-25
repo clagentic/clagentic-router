@@ -12,18 +12,19 @@ import (
 	"time"
 )
 
-// parseIntHeader parses a header value as int64.
-// Returns 0 if the header is absent or not a valid integer.
-func parseIntHeader(h http.Header, key string) int64 {
+// parseIntHeader parses a header value as int64. ok is false, and the value 0,
+// when the header is absent or not a valid integer, so that a reported 0 can be
+// told apart from no report.
+func parseIntHeader(h http.Header, key string) (n int64, ok bool) {
 	v := h.Get(key)
 	if v == "" {
-		return 0
+		return 0, false
 	}
 	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	return n
+	return n, true
 }
 
 // parseDurationResetHeader parses an OpenAI-style duration reset header (e.g. "6m0s",
