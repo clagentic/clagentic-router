@@ -9,30 +9,32 @@ package backend
 
 import (
 	"context"
-	"os"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
+// grandchildLife is how long the grandchild holds the pipes: far past the
+// limit below, so a late return on a loaded host is still told apart from an
+// Invoke that waited for the grandchild.
+const grandchildLife = 30 * time.Second
+
 // writeGrandchildBin writes a script that backgrounds a long sleep (the
 // grandchild inherits stdout/stderr) and waits on it. Killing the script's
-// own PID leaves the sleep holding the pipes open for 6 s, longer than the
-// deadline plus SubprocessWaitDelay plus slack used below.
+// own PID leaves the sleep holding the pipes open.
 func writeGrandchildBin(t *testing.T, dir, name string) string {
 	t.Helper()
-	script := "#!/bin/sh\nsleep 6 &\nwait\n"
+	script := fmt.Sprintf("#!/bin/sh\nsleep %d &\nwait\n", int(grandchildLife.Seconds()))
 	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, []byte(script), 0755); err != nil {
-		t.Fatalf("write grandchild bin: %v", err)
-	}
+	writeProgram(t, p, script)
 	return p
 }
 
 func TestCLIAdapters_GrandchildHoldingPipes_InvokeReturnsWithinWaitDelay(t *testing.T) {
 	const deadline = 150 * time.Millisecond
-	const slack = 1500 * time.Millisecond
+	const slack = 10 * time.Second
 	req := &Request{Messages: []Message{{Role: "user", Content: "ping"}}}
 
 	cases := []struct {
@@ -62,6 +64,7 @@ func TestCLIAdapters_GrandchildHoldingPipes_InvokeReturnsWithinWaitDelay(t *test
 			start := time.Now()
 			_, err := tc.build(bin).Invoke(ctx, req)
 			elapsed := time.Since(start)
+			t.Logf("Invoke returned after %s", elapsed)
 
 			if elapsed > deadline+SubprocessWaitDelay+slack {
 				t.Fatalf("Invoke returned after %s, want within deadline %s + WaitDelay %s + slack (grandchild held the pipes)",

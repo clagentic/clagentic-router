@@ -14,7 +14,6 @@ package backend
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -34,9 +33,7 @@ func writeSleepBin(t *testing.T, dir, name string) string {
 	// an orphaned "sleep 10" running to completion under a different PID.
 	script := "#!/bin/sh\nexec sleep 10\n"
 	binPath := filepath.Join(dir, name)
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write sleep bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 

@@ -81,9 +81,7 @@ func TestCLIAdapters_FailureReason(t *testing.T) {
 					t.Fatalf("mkdir: %v", err)
 				}
 				bin := filepath.Join(dir, a.name)
-				if err := os.WriteFile(bin, []byte(row.script), 0755); err != nil {
-					t.Fatalf("write bin: %v", err)
-				}
+				writeProgram(t, bin, row.script)
 				adapter := a.build(bin)
 				if row.noPATH {
 					// dir holds no file under a CLI's own name, and the
