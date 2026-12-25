@@ -784,6 +784,12 @@ func (r *Router) AllSnapshots() map[string]state.Snapshot {
 	return result
 }
 
+// Availability reports whether routing may use the backend of snap now, under
+// the configured strategy.
+func (r *Router) Availability(snap state.Snapshot) Availability {
+	return availability(snap, r.cfg.Backends[snap.BackendID], r.cfg.Routing.Strategy, time.Now())
+}
+
 // ForceReset resets a backend's state to Unknown for re-probing.
 func (r *Router) ForceReset(backendID string) error {
 	r.mu.RLock()
@@ -935,14 +941,11 @@ const nearTieEpsilon = 0.05
 // chosen uniformly at random — this spreads load and prevents thundering-herd
 // routing without masking real score differences. Returns ("", 0) if all score 0.
 func (r *Router) selectBest(candidates []string, req *backend.Request) (string, float64) {
-	if r.cfg.Routing.Strategy == "ordered" {
-		// Ordered strategy: return first non-offline candidate, no scoring
+	if r.cfg.Routing.Strategy == strategyOrdered {
+		// Ordered strategy: return first usable candidate, no scoring
 		for _, bid := range candidates {
-			if bs, ok := r.states[bid]; ok {
-				snap := bs.Snapshot()
-				if snap.Status != state.StatusOffline && !snap.QuotaExhausted {
-					return bid, 1.0 // score=1.0 sentinel for ordered strategy
-				}
+			if bs, ok := r.states[bid]; ok && r.Availability(bs.Snapshot()).Usable() {
+				return bid, 1.0 // score=1.0 sentinel for ordered strategy
 			}
 		}
 		return "", 0
