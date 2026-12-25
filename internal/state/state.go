@@ -117,6 +117,8 @@ type BackendState struct {
 	LocalVRAMHeadroomPct   float64 // 0.0–1.0; -1.0 = unknown
 	LocalModelHot          bool
 	LocalCapacityUpdatedAt time.Time
+	// LocalLoading is set while a local server answers that its model is loading.
+	LocalLoading bool
 
 	// Cost / usage tracking
 	TotalCalls        int64
@@ -180,6 +182,7 @@ type Snapshot struct {
 	LocalVRAMHeadroomPct   float64 // 0.0–1.0; -1.0 = unknown
 	LocalModelHot          bool
 	LocalCapacityUpdatedAt time.Time
+	LocalLoading           bool
 
 	TotalCalls        int64
 	TotalTokensEst    int64
@@ -242,6 +245,7 @@ func (s *BackendState) Snapshot() Snapshot {
 		LocalVRAMHeadroomPct:       s.LocalVRAMHeadroomPct,
 		LocalModelHot:              s.LocalModelHot,
 		LocalCapacityUpdatedAt:     s.LocalCapacityUpdatedAt,
+		LocalLoading:               s.LocalLoading,
 		TotalCalls:                 s.TotalCalls,
 		TotalTokensEst:             s.TotalTokensEst,
 		TotalCostUSDEst:            s.TotalCostUSDEst,
@@ -254,6 +258,7 @@ func (s *BackendState) Snapshot() Snapshot {
 		snap.LocalSlotsIdle, snap.LocalSlotsTotal = 0, 0
 		snap.LocalVRAMHeadroomPct, snap.LocalModelHot = -1, false
 		snap.LocalCapacityUpdatedAt = time.Time{}
+		snap.LocalLoading = false
 	}
 	return snap
 }
@@ -688,6 +693,18 @@ func (s *BackendState) SetLocalCapacity(slotsIdle, slotsTotal int, vramHeadroomP
 	s.LocalVRAMHeadroomPct = vramHeadroomPct
 	s.LocalModelHot = modelHot
 	s.LocalCapacityUpdatedAt = time.Now().UTC()
+	s.LocalLoading = false
+}
+
+// SetLocalLoading records a reading of a local server that is still loading its
+// model. It holds until the next reading, or until it is too old.
+func (s *BackendState) SetLocalLoading() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LocalSlotsIdle, s.LocalSlotsTotal = 0, 0
+	s.LocalVRAMHeadroomPct, s.LocalModelHot = -1, false
+	s.LocalCapacityUpdatedAt = time.Now().UTC()
+	s.LocalLoading = true
 }
 
 // SetSlotPollInterval makes a capacity reading unknown once three polls of this

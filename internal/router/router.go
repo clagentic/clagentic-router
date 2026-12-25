@@ -203,20 +203,17 @@ func (r *Router) RegisterLlamaCppPoller(p *backend.LlamaCppPoller) {
 		if bs == nil {
 			return
 		}
-		slotsIdle := snap.SlotsIdle
-		slotsTotal := snap.TotalSlots
-		if !snap.Healthy {
-			// Server is loading; treat as 0 idle, 0 total so scorer hard-blocks.
-			slotsIdle = 0
-			slotsTotal = 0
+		if snap.Healthy {
+			// llama.cpp has no VRAM API in this slice; pass -1 (unknown).
+			// ModelHot is always true for llama.cpp (it serves one model).
+			bs.SetLocalCapacity(snap.SlotsIdle, snap.TotalSlots, -1.0, true)
+		} else {
+			bs.SetLocalLoading()
 		}
-		// llama.cpp has no VRAM API in this slice; pass -1 (unknown).
-		// ModelHot is always true for llama.cpp (it serves one model).
-		bs.SetLocalCapacity(slotsIdle, slotsTotal, -1.0, snap.Healthy)
 		slog.Debug("llamacpp_poller: capacity updated",
 			"backend", bid,
-			"slots_idle", slotsIdle,
-			"slots_total", slotsTotal,
+			"slots_idle", snap.SlotsIdle,
+			"slots_total", snap.TotalSlots,
 			"healthy", snap.Healthy,
 		)
 	}

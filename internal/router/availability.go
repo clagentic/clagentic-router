@@ -19,6 +19,7 @@ type Reason string
 const (
 	ReasonQuotaExhausted Reason = "quota_exhausted"
 	ReasonOffline        Reason = "offline"
+	ReasonLoading        Reason = "loading"
 	ReasonNoIdleSlot     Reason = "no_idle_slot"
 	ReasonRateWindowFull Reason = "rate_window_full"
 )
@@ -43,6 +44,8 @@ func availability(snap state.Snapshot, cfg *config.BackendConfig, strategy strin
 		a.Reason, end = ReasonQuotaExhausted, snap.QuotaResetAt
 	case snap.Status == state.StatusOffline:
 		a.Reason, a.LastErrorType, end = ReasonOffline, snap.LastErrorType, snap.RateLimitResetAt
+	case snap.LocalLoading:
+		a.Reason = ReasonLoading
 	// The ordered strategy queues on a busy server rather than pass it by.
 	case strategy != strategyOrdered && snap.LocalSlotsTotal > 0 && snap.LocalSlotsIdle == 0:
 		a.Reason = ReasonNoIdleSlot

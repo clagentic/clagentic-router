@@ -5,7 +5,10 @@ package router
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -176,6 +179,63 @@ func TestRoute_SlotReadingExpires(t *testing.T) {
 	if _, _, err := r.Route(context.Background(), testReq(), []string{"b"}); err != nil {
 		t.Fatalf("after three missed polls: %v", err)
 	}
+}
+
+// A llama.cpp server that answers 503 gets no request, under either strategy,
+// until a poll answers 200 or the reading is too old. A cold Ollama model is not
+// loading and is still used.
+func TestRoute_LoadingServer(t *testing.T) {
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+		fmt.Fprint(w, `{"slots_idle":1,"slots_processing":0}`)
+	}))
+	defer srv.Close()
+
+	for _, strategy := range []string{"scored", strategyOrdered} {
+		for _, then := range []string{"poll answers 200", "every later poll fails"} {
+			t.Run(strategy+", "+then, func(t *testing.T) {
+				r := scoredRouter(func() *backend.Response { return &backend.Response{Content: "ok"} })
+				r.cfg.Routing.Strategy = strategy
+				p := backend.NewLlamaCppPoller("b", srv.URL, 100*time.Millisecond, nil)
+				r.RegisterLlamaCppPoller(p)
+				poll := func(code int) {
+					status.Store(int32(code))
+					reading, err := p.Poll(context.Background())
+					if err != nil {
+						t.Fatalf("poll: %v", err)
+					}
+					p.OnUpdate(reading)
+				}
+
+				poll(http.StatusServiceUnavailable)
+				if _, _, err := r.Route(context.Background(), testReq(), []string{"b"}); err == nil {
+					t.Fatal("a loading server got a request")
+				}
+				if got := r.Availability(r.states["b"].Snapshot()).Reason; got != ReasonLoading {
+					t.Errorf("reason = %q, want loading", got)
+				}
+				if then == "poll answers 200" {
+					poll(http.StatusOK)
+				} else {
+					time.Sleep(350 * time.Millisecond)
+				}
+				if _, _, err := r.Route(context.Background(), testReq(), []string{"b"}); err != nil {
+					t.Fatalf("after %s: %v", then, err)
+				}
+			})
+		}
+	}
+
+	t.Run("cold Ollama model", func(t *testing.T) {
+		r := scoredRouter(func() *backend.Response { return &backend.Response{Content: "ok"} })
+		p := backend.NewOllamaPoller("b", "http://unused.invalid", "m", 0, time.Hour, nil)
+		r.RegisterOllamaPoller(p)
+		p.OnUpdate(backend.OllamaCapacity{})
+		if _, _, err := r.Route(context.Background(), testReq(), []string{"b"}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // One refusal of a request for its size must not keep small ones away.
