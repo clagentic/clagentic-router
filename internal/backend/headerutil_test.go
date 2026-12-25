@@ -13,14 +13,15 @@ func TestParseIntHeader(t *testing.T) {
 		header string
 		value  string
 		want   int64
+		wantOK bool
 	}{
-		{"happy path positive", "x-ratelimit-remaining-tokens", "5000", 5000},
-		{"zero value", "x-ratelimit-remaining-tokens", "0", 0},
-		{"absent header", "x-ratelimit-remaining-tokens", "", 0},
-		{"not a number", "x-ratelimit-remaining-tokens", "abc", 0},
-		{"float string", "x-ratelimit-remaining-tokens", "3.14", 0},
-		{"negative value", "x-ratelimit-remaining-tokens", "-1", -1},
-		{"large value", "x-ratelimit-remaining-tokens", "1000000", 1_000_000},
+		{"happy path positive", "x-ratelimit-remaining-tokens", "5000", 5000, true},
+		{"zero value", "x-ratelimit-remaining-tokens", "0", 0, true},
+		{"absent header", "x-ratelimit-remaining-tokens", "", 0, false},
+		{"not a number", "x-ratelimit-remaining-tokens", "abc", 0, false},
+		{"float string", "x-ratelimit-remaining-tokens", "3.14", 0, false},
+		{"negative value", "x-ratelimit-remaining-tokens", "-1", -1, true},
+		{"large value", "x-ratelimit-remaining-tokens", "1000000", 1_000_000, true},
 	}
 
 	for _, tc := range cases {
@@ -29,9 +30,9 @@ func TestParseIntHeader(t *testing.T) {
 			if tc.value != "" {
 				h.Set(tc.header, tc.value)
 			}
-			got := parseIntHeader(h, tc.header)
-			if got != tc.want {
-				t.Errorf("parseIntHeader(%q) = %d, want %d", tc.value, got, tc.want)
+			got, ok := parseIntHeader(h, tc.header)
+			if got != tc.want || ok != tc.wantOK {
+				t.Errorf("parseIntHeader(%q) = %d, %v, want %d, %v", tc.value, got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}

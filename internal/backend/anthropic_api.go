@@ -274,13 +274,13 @@ func (a *AnthropicAPIAdapter) Invoke(ctx context.Context, req *Request) (*Respon
 		"tool_uses", len(toolUses), "stop_reason", out.StopReason, "request_id", RequestIDFromCtx(ctx))
 
 	rl := RateLimitInfo{
-		TokensRemaining:   parseIntHeader(resp.Header, "anthropic-ratelimit-tokens-remaining"),
-		TokensLimit:       parseIntHeader(resp.Header, "anthropic-ratelimit-tokens-limit"),
-		TokensResetAt:     parseRFC3339Header(resp.Header, "anthropic-ratelimit-tokens-reset"),
-		RequestsRemaining: parseIntHeader(resp.Header, "anthropic-ratelimit-requests-remaining"),
-		RequestsLimit:     parseIntHeader(resp.Header, "anthropic-ratelimit-requests-limit"),
-		RequestsResetAt:   parseRFC3339Header(resp.Header, "anthropic-ratelimit-requests-reset"),
+		TokensResetAt:   parseRFC3339Header(resp.Header, "anthropic-ratelimit-tokens-reset"),
+		RequestsResetAt: parseRFC3339Header(resp.Header, "anthropic-ratelimit-requests-reset"),
 	}
+	rl.TokensRemaining, rl.TokensRemainingSet = parseIntHeader(resp.Header, "anthropic-ratelimit-tokens-remaining")
+	rl.TokensLimit, _ = parseIntHeader(resp.Header, "anthropic-ratelimit-tokens-limit")
+	rl.RequestsRemaining, rl.RequestsRemainingSet = parseIntHeader(resp.Header, "anthropic-ratelimit-requests-remaining")
+	rl.RequestsLimit, _ = parseIntHeader(resp.Header, "anthropic-ratelimit-requests-limit")
 
 	return &Response{
 		Content:             text,

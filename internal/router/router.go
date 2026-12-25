@@ -272,7 +272,7 @@ func (r *Router) startQuotaProbers(ctx context.Context) {
 			// guard above), so effectiveRateLimitEvent's header-synthesis
 			// fallback is always a no-op here (claude_cli never populates
 			// RateLimitInfo) — used anyway for a single call path, not two.
-			r.applyRateLimitEvent(ctx, probeBid, effectiveRateLimitEvent(resp))
+			r.applyRateLimitEvent(ctx, probeBid, effectiveRateLimitEvent(resp), time.Time{})
 		})
 		slog.Info("quota_probe: started probe loop", "backend", probeBid)
 	}
@@ -408,7 +408,8 @@ func (r *Router) Route(ctx context.Context, req *backend.Request, chain []string
 		if err == nil {
 			// Success
 			r.recordSuccess(bid, resp, latencyMS)
-			r.applyRateLimitEvent(ctx, bid, effectiveRateLimitEvent(resp))
+			event := effectiveRateLimitEvent(resp)
+			r.applyRateLimitEvent(ctx, bid, event, fallbackResetAt(resp, event))
 
 			meta := &RouteMeta{
 				BackendID:     bid,
@@ -1019,7 +1020,7 @@ func (r *Router) recordSuccess(bid string, resp *backend.Response, latencyMS int
 	)
 	// Harvest rate-limit header data from the response (fields are zero-value when
 	// the adapter did not populate them, e.g. CLI adapters).
-	if resp.RateLimitInfo.TokensRemaining > 0 || resp.RateLimitInfo.RequestsRemaining > 0 {
+	if resp.RateLimitInfo.TokensRemainingKnown() || resp.RateLimitInfo.RequestsRemainingKnown() {
 		bs.UpdateRateLimitFromResponse(
 			resp.RateLimitInfo.TokensRemaining,
 			resp.RateLimitInfo.RequestsRemaining,
@@ -1099,30 +1100,36 @@ func effectiveRateLimitEvent(resp *backend.Response) *backend.RateLimitEvent {
 // rate_limit_event populates (lr-c98c Slice E goal: "single quota_snapshots
 // table as the source of truth for all backends").
 //
-// Utilization is computed as 1.0 - (remaining/limit) ONLY when both the
-// remaining and limit fields are non-zero (i.e. the provider actually sent
-// both headers this response) — per this task's own goal statement, an
-// absent signal must be storable as NULL utilization, never a fabricated
-// 0.0, which would be indistinguishable from "quota fully available" and is
-// strictly worse than recording nothing. Tokens window is preferred over
-// requests window when both are present, matching this repo's existing
-// token-oriented scoring model (Score/EMA operate on token estimates, not
-// request counts).
+// A window is used only when the provider sent its remaining count (0
+// included) and a positive limit: an absent signal must never become a
+// utilization of 0.0 or 1.0. An exhausted window wins over one with headroom,
+// because the next request is refused by whichever is empty; of two exhausted
+// windows the later reset wins. Otherwise the tokens window is preferred,
+// matching this repo's token-oriented scoring model (Score/EMA operate on
+// token estimates, not request counts).
 //
-// Returns nil when neither window has both remaining and limit populated —
-// the common case for any adapter that does not set RateLimitInfo at all
-// (CLI adapters, ollama_http, bedrock_api — see this function's callers'
-// doc for the full per-adapter breadth statement).
+// Returns nil when neither window is usable — the common case for any adapter
+// that does not set RateLimitInfo at all (CLI adapters, ollama_http,
+// bedrock_api).
 func synthesizeRateLimitEventFromHeaders(rl backend.RateLimitInfo) *backend.RateLimitEvent {
+	tokens := rl.TokensRemainingKnown() && rl.TokensLimit > 0
+	requests := rl.RequestsRemainingKnown() && rl.RequestsLimit > 0
+	if tokens && requests {
+		tokensOut, requestsOut := rl.TokensRemaining == 0, rl.RequestsRemaining == 0
+		if requestsOut && (!tokensOut || resetOrFallback(rl.RequestsResetAt).After(resetOrFallback(rl.TokensResetAt))) {
+			tokens = false
+		}
+	}
+
 	var (
 		remaining, limit int64
 		resetAt          time.Time
 		rateLimitType    string
 	)
 	switch {
-	case rl.TokensRemaining > 0 && rl.TokensLimit > 0:
+	case tokens:
 		remaining, limit, resetAt, rateLimitType = rl.TokensRemaining, rl.TokensLimit, rl.TokensResetAt, "tokens"
-	case rl.RequestsRemaining > 0 && rl.RequestsLimit > 0:
+	case requests:
 		remaining, limit, resetAt, rateLimitType = rl.RequestsRemaining, rl.RequestsLimit, rl.RequestsResetAt, "requests"
 	default:
 		return nil
@@ -1145,6 +1152,31 @@ func synthesizeRateLimitEventFromHeaders(rl backend.RateLimitInfo) *backend.Rate
 	}
 }
 
+// exhaustedResetFallback is how long an exhausted header window with no usable
+// reset keeps its backend offline. The headers describe per-minute windows.
+const exhaustedResetFallback = 60 * time.Second
+
+// resetOrFallback returns resetAt, or the fallback time when it is unknown.
+func resetOrFallback(resetAt time.Time) time.Time {
+	if resetAt.IsZero() {
+		return time.Now().Add(exhaustedResetFallback)
+	}
+	return resetAt
+}
+
+// fallbackResetAt returns when backend state should end an exhaustion that was
+// synthesized from headers without a usable reset; zero in every other case.
+// Without it nothing would bring the backend back, and a reset time left over
+// in state would stay in force. It is kept off the event so quota_snapshots
+// records only what the provider sent.
+func fallbackResetAt(resp *backend.Response, e *backend.RateLimitEvent) time.Time {
+	if resp.RateLimitEvent != nil || e == nil || e.Utilization == nil ||
+		!e.ResetsAt.IsZero() || !state.UtilizationExhaustsQuota(*e.Utilization) {
+		return time.Time{}
+	}
+	return resetOrFallback(e.ResetsAt)
+}
+
 // applyRateLimitEvent persists a quota snapshot to the store, updates
 // BackendState quota fields, and logs the event. e is either a real
 // claude_cli rate_limit_event or a synthetic event built by
@@ -1153,8 +1185,9 @@ func synthesizeRateLimitEventFromHeaders(rl backend.RateLimitInfo) *backend.Rate
 // is one shared history table regardless of which backend family produced
 // the data (this task's stated goal). nil (no event, no usable headers) is
 // the common case for gemini_cli, codex_cli, and any adapter whose response
-// carries neither — a no-op, not an error.
-func (r *Router) applyRateLimitEvent(ctx context.Context, bid string, e *backend.RateLimitEvent) {
+// carries neither — a no-op, not an error. A non-zero fallbackReset (see
+// fallbackResetAt) is the reset given to backend state only.
+func (r *Router) applyRateLimitEvent(ctx context.Context, bid string, e *backend.RateLimitEvent, fallbackReset time.Time) {
 	if e == nil {
 		return
 	}
@@ -1202,10 +1235,14 @@ func (r *Router) applyRateLimitEvent(ctx context.Context, bid string, e *backend
 		ObservedAt:    time.Now().UTC(),
 	}
 
+	stateResetsAt := e.ResetsAt
+	if !fallbackReset.IsZero() {
+		stateResetsAt = fallbackReset
+	}
 	bs.UpdateFromRateLimitEvent(state.RateLimitEventData{
 		Status:            e.Status,
 		RateLimitType:     e.RateLimitType,
-		ResetsAt:          e.ResetsAt,
+		ResetsAt:          stateResetsAt,
 		Utilization:       e.Utilization,
 		LastQuotaSnapshot: snap,
 	})
