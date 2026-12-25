@@ -48,7 +48,7 @@ send or can expect → this file.
 | GET | /logs | Recent call log (`?from=RFC3339&to=RFC3339`) |
 | GET | /stats | Aggregated call statistics |
 | POST | /backends/{id}/reset | Clear error state, re-probe |
-| POST | /backends/{id}/disable | Force backend offline |
+| POST | /backends/{id}/disable | Take a backend out until enable or reset, over restarts too |
 | POST | /backends/{id}/enable | Re-enable a disabled backend |
 | POST | /webhooks | Register a webhook |
 | DELETE | /webhooks/{id} | Remove a webhook |
@@ -316,8 +316,9 @@ strategy in force. `/health` and `/doctor` always answer 200.
 
 | `reason` | Routing refuses the backend because | `until`, when known |
 |---|---|---|
+| `disabled` | a person disabled it; only enable or reset ends this | never |
 | `quota_exhausted` | its quota is reported used up | the quota reset |
-| `offline` | it is offline: repeated failures, an auth, quota or model error, or disabled by hand | the rate-limit reset |
+| `offline` | it is offline: repeated failures, or an auth, quota or model error | the rate-limit reset |
 | `loading` | its llama.cpp server answered 503, still loading the model. Ends with the next good poll, or after three poll intervals without one | never |
 | `rate_window_full` | 95% of `rate_window_max_messages` is used | the end of the window; the count is cleared within 30 seconds after it |
 | `no_idle_slot` | its llama.cpp server has no idle slot. **`scored` only**: `ordered` still sends it requests | never |
@@ -353,6 +354,42 @@ refuses.
   the request's tools. For a tool-bearing request with a mixed chain, the entries
   without a tool-capable backend are already dropped from the list. The caller's
   answer does not say more than before.
+
+A disabled backend has `status` `offline`, and no recovery, active or quota
+probe calls it and it sends no state alert. `/doctor` still calls it, because a
+person asks for that; the result changes nothing. `/v1/models` and `/quota` keep
+showing what is on record underneath, such as `quota_exhausted` or the last
+error type.
+
+## What a restart keeps
+
+With a database, a start restores each backend's status, failure count, last
+success and failure, quota, message window, totals and the disabled mark. The
+session cost, the latency average, header windows and local server readings start
+empty. A row that cannot be read gives one warning and a fresh state.
+
+A restart therefore does not clear an offline backend. At the start:
+
+- a quota or rate-limit reset that passed meanwhile ends the block at once, and
+  a message window that ended is emptied;
+- a backend offline for a wrong model setting (`model_config`) is `unknown` and
+  gets one request, so correcting the setting and restarting is enough;
+- every other block stays, and the log has one line for each backend that is not
+  used: `backend`, `reason`, `until` when known, and `back_by`.
+
+| `back_by` | The backend comes back |
+|---|---|
+| `enable` | by `POST /backends/{id}/enable` or `reset` |
+| `its reset` | at the first health check after `until` |
+| `its window end` | within 30 seconds after `until` |
+| `recovery probe` | when a probe of an offline backend succeeds (`routing.offline_recovery_probe_interval_seconds`) |
+| `reset by hand` | only by `POST /backends/{id}/reset`: the recovery probe is set to 0, or does not apply |
+
+**Going back to an older version loses the disabled mark.** Such a version reads
+and writes the database, but its first save clears the mark, so disable the
+backend again. A backend disabled before the update to this version has no mark:
+it starts offline, the recovery probe can bring it back, and it has to be
+disabled again.
 
 ## Routing invariants an agent must not assume around
 
