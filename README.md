@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://clagentic.ai"><img src="https://img.shields.io/badge/-clagentic.ai-00CFFF?style=flat&logoColor=white" alt="clagentic.ai" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-FSL--1.1--MIT-blue?style=flat" alt="License: FSL-1.1-MIT" /></a>
-  <img src="https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go&logoColor=white" alt="Go 1.25+" />
+  <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go&logoColor=white" alt="Go 1.27+" />
   <img src="https://img.shields.io/badge/API-OpenAI--compatible-412991?style=flat" alt="OpenAI-compatible API" />
   <a href="https://ko-fi.com/clagentic"><img src="https://img.shields.io/badge/Ko--fi-FF5E5B?style=flat&logo=ko-fi&logoColor=white&label=support" alt="Support on Ko-fi" /></a>
 </p>
@@ -67,7 +67,7 @@ export CLAGENTIC_ROUTER_TOKEN=mysecret
 # api_key  = "mysecret"
 ```
 
-**Requirements:** Go 1.25+. No CGO — pure Go SQLite via `modernc.org/sqlite`.
+**Requirements:** Go 1.27.5+, or an older `go` command that can download it (`GOTOOLCHAIN=auto`). No CGO — pure Go SQLite via `modernc.org/sqlite`.
 
 Full install/configure/deploy walkthrough: [docs/OPERATOR-GUIDE.md](docs/OPERATOR-GUIDE.md).
 

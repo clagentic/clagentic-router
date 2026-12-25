@@ -30,7 +30,7 @@ export CLAGENTIC_ROUTER_TOKEN=mysecret
 # api_key  = "mysecret"
 ```
 
-**Requirements:** Go 1.25+. No CGO — pure Go SQLite via `modernc.org/sqlite`.
+**Requirements:** Go 1.27.5+, or an older `go` command that can download it (`GOTOOLCHAIN=auto`). No CGO — pure Go SQLite via `modernc.org/sqlite`.
 
 ```bash
 make tidy     # go mod tidy

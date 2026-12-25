@@ -103,3 +103,28 @@ merge:
     - cmd: ["go", "run", "./cmd/clagentic-router", "update", "--source-dir", "."]
       description: "rebuild+install+restart from the merged source tree (immune to installed-binary staleness; see comment above)"
       on_failure: fail
+
+  # restore_steps: `loadout-post-merge --restore` runs these to build and
+  # install the tree from before a pull request's merge ({merged_sha}^1).
+  # - Valid for a merge commit or a squash, not for a rebase of several commits.
+  # - Also takes out everything merged later.
+  # - The base branch still holds the change afterwards, so a revert or a fix
+  #   has to follow.
+  # - A clone and not a worktree: older Go versions stamp a build in a linked
+  #   worktree with the outer checkout.
+  restore_steps:
+    - cmd: ["rm", "-rf", ".restore-src"]
+      description: "remove a leftover from an earlier run"
+      on_failure: fail
+    - cmd: ["git", "clone", "--quiet", "--no-checkout", ".", ".restore-src"]
+      description: "clone this tree into a scratch directory"
+      on_failure: fail
+    - cmd: ["git", "-C", ".restore-src", "checkout", "--quiet", "--detach", "{merged_sha}^1"]
+      description: "check out the first parent of the merge"
+      on_failure: fail
+    - cmd: ["go", "-C", ".restore-src", "run", "./cmd/clagentic-router", "update", "--source-dir", "."]
+      description: "rebuild+install+restart from that tree"
+      on_failure: fail
+    - cmd: ["rm", "-rf", ".restore-src"]
+      description: "remove the scratch clone"
+      on_failure: fail
