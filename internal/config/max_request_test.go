@@ -55,3 +55,40 @@ func TestTimeoutWarning_DerivedFromDefaultConstant(t *testing.T) {
 		t.Errorf("warning does not carry %q: %s", DefaultBackendTimeout, buf.String())
 	}
 }
+
+func TestValidate_MessageLimitNeedsAWindow(t *testing.T) {
+	cases := []struct {
+		name         string
+		seconds      int
+		wantLimit    int
+		wantWarnings int
+	}{
+		{name: "no window length", wantWarnings: 1},
+		{name: "both set", seconds: 60, wantLimit: 5},
+	}
+
+	prev := slog.Default()
+	defer slog.SetDefault(prev)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			b := &BackendConfig{Adapter: AdapterOllamaHTTP, URL: "http://unused.invalid",
+				RateWindowSeconds: tc.seconds, RateWindowMaxMessages: 5}
+			if err := (&Config{Backends: map[string]*BackendConfig{"b": b}}).validate(); err != nil {
+				t.Fatalf("validate: %v", err)
+			}
+			if b.RateWindowMaxMessages != tc.wantLimit {
+				t.Errorf("limit = %d, want %d", b.RateWindowMaxMessages, tc.wantLimit)
+			}
+			log := buf.String()
+			if got := strings.Count(log, "level=WARN"); got != tc.wantWarnings {
+				t.Errorf("warnings = %d, want %d: %s", got, tc.wantWarnings, log)
+			}
+			if tc.wantWarnings > 0 && (!strings.Contains(log, "rate_window_max_messages") ||
+				!strings.Contains(log, "rate_window_seconds") || !strings.Contains(log, "not in force")) {
+				t.Errorf("warning does not say what is not in force: %s", log)
+			}
+		})
+	}
+}

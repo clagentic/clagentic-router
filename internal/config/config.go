@@ -808,6 +808,13 @@ func (c *Config) validate() error {
 				"set timeout_seconds explicitly if this backend legitimately runs longer",
 				"backend", id)
 		}
+		// Without a window length the message count is never reset, so the limit
+		// would take the backend out for good.
+		if b.RateWindowMaxMessages > 0 && b.RateWindowSeconds <= 0 {
+			slog.Warn("config: rate_window_max_messages is set without rate_window_seconds; the limit is not in force",
+				"backend", id)
+			b.RateWindowMaxMessages = 0
+		}
 	}
 	// Fill routing defaults
 	if c.Routing.DegradedFailureThreshold <= 0 {
