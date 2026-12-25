@@ -162,7 +162,7 @@ smoke:
   steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-go@v5
-      with: { go-version: '1.25' }
+      with: { go-version: '1.27' }
     - name: Start Ollama
       run: |
         curl -fsSL https://ollama.com/install.sh | sh
