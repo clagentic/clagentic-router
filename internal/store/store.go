@@ -212,8 +212,8 @@ func (s *Store) LoadState(backendID string) (state.Snapshot, error) {
 	var snap state.Snapshot
 	snap.BackendID = backendID
 
-	var status, lastSuccessAt, lastFailureAt, lastErrorType, lastErrorRaw string
-	var quotaResetAt, rateLimitResetAt, rateWindowStart, updatedAt sql.NullString
+	var status, lastErrorType, lastErrorRaw string
+	var lastSuccessAt, lastFailureAt, quotaResetAt, rateLimitResetAt, rateWindowStart, updatedAt sql.NullString
 	var quotaExhausted int
 
 	err := row.Scan(
@@ -237,8 +237,8 @@ func (s *Store) LoadState(backendID string) (state.Snapshot, error) {
 	snap.LastErrorType = state.ErrorType(lastErrorType)
 	snap.LastErrorRaw = lastErrorRaw
 	snap.QuotaExhausted = quotaExhausted != 0
-	snap.LastSuccessAt = parseTime(lastSuccessAt)
-	snap.LastFailureAt = parseTime(lastFailureAt)
+	snap.LastSuccessAt = parseNullTime(lastSuccessAt)
+	snap.LastFailureAt = parseNullTime(lastFailureAt)
 	snap.QuotaResetAt = parseNullTime(quotaResetAt)
 	snap.RateLimitResetAt = parseNullTime(rateLimitResetAt)
 	snap.RateWindowStart = parseNullTime(rateWindowStart)

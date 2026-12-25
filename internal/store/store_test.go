@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/clagentic/clagentic-router/internal/state"
 )
 
 // TestOpen_FilePermissions verifies that Open creates the DB file with mode 0600.
@@ -364,5 +366,38 @@ func TestStore_PersistenceAcrossOps(t *testing.T) {
 	}
 	if len(rows) != 1 {
 		t.Errorf("expected 1 persisted row, got %d", len(rows))
+	}
+}
+
+// A backend that never failed or never succeeded has NULL in that column; its
+// saved state loads like any other.
+func TestLoadState_UnsetTimes(t *testing.T) {
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name             string
+		success, failure time.Time
+	}{
+		{name: "no failure", success: at},
+		{name: "no success", failure: at},
+		{name: "neither"},
+		{name: "both", success: at, failure: at},
+	}
+	for _, tc := range cases {
+		s := tempStore(t)
+		want := state.Snapshot{
+			BackendID: "b", Status: state.StatusDegraded, ConsecutiveFailures: 3,
+			LastSuccessAt: tc.success, LastFailureAt: tc.failure,
+			LastErrorType: state.ErrTypeRateLimit, LastErrorRaw: "raw",
+			QuotaExhausted: true, QuotaResetAt: at, QuotaTokensRemaining: 5, QuotaTokensTotal: 10,
+			RateLimitResetAt: at, RateWindowMessages: 2, RateWindowTokensEst: 30, RateWindowStart: at,
+			TotalCalls: 7, TotalTokensEst: 70, TotalCostUSDEst: 1.5, UpdatedAt: at,
+		}
+		s.SaveState(want)
+		got, err := s.LoadState("b")
+		if err != nil {
+			t.Errorf("%s: LoadState: %v", tc.name, err)
+		} else if got != want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, got, want)
+		}
 	}
 }
