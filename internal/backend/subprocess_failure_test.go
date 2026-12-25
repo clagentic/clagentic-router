@@ -20,8 +20,6 @@ func TestCLIAdapters_FailureReason(t *testing.T) {
 	const marker = "MARKER"
 	// Allowlisted by buildCLIEnv, so it does reach the subprocess environment.
 	t.Setenv("LC_MARKER_TEST", marker+"env")
-	// Keeps the subprocess HOME and credential sync away from the real ones.
-	t.Setenv("HOME", t.TempDir())
 
 	adapters := []struct {
 		name  string
