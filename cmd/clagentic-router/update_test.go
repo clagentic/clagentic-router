@@ -9,6 +9,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -298,9 +299,9 @@ func TestSystemctlRestartArgs(t *testing.T) {
 
 // TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart verifies
 // runUpdate's switch actually routes "systemd-user" to the user-scope restart
-// path (lr-574334 A1). This host's test environment has no reachable
-// `systemctl --user` session, so the real systemctl invocation is expected to
-// fail — the assertion here is that it fails with a systemctl error naming
+// path (lr-574334 A1). The unit name is random, so no host has that unit: the
+// real systemctl invocation fails everywhere and never restarts an installed
+// service — the assertion here is that it fails with a systemctl error naming
 // "--user", not the config-validation "unknown value" error a config typo
 // would produce, and not a silent no-op the way "none" would behave.
 func TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart(t *testing.T) {
@@ -322,6 +323,7 @@ func TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart(t *testi
 	deploy := config.DeployConfig{
 		SourceDir:      repoRoot,
 		InstallPath:    installPath,
+		ServiceName:    "clagentic-router-test-" + rand.Text(),
 		ServiceManager: "systemd-user",
 	}
 
@@ -334,13 +336,12 @@ func TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart(t *testi
 	err = runUpdate(deploy, devNull)
 	// The build+install steps must have succeeded (binary lands at
 	// installPath) regardless of whether the restart itself succeeds in this
-	// sandboxed test environment — install must never be gated on restart.
+	// test — install must never be gated on restart.
 	if _, statErr := os.Stat(installPath); statErr != nil {
 		t.Errorf("expected installed binary at %s even if restart fails, stat err: %v", installPath, statErr)
 	}
-	// This host's test environment has no reachable `systemctl --user`
-	// session (guarded by the t.Skip above only when systemctl itself is
-	// entirely absent from PATH), so the restart is expected to fail here —
+	// No host has the unit (the t.Skip above covers only systemctl being
+	// entirely absent from PATH), so the restart must fail —
 	// runUpdate must return a non-nil error, and that error must name the
 	// "--user" restart invocation it actually attempted. Asserting only
 	// "IF err != nil THEN it names --user" (the prior form of this check) is
@@ -349,9 +350,8 @@ func TestRunUpdate_ServiceManagerSystemdUser_DispatchesUserScopeRestart(t *testi
 	// dispatching a system-scope restart that happened to succeed — neither
 	// of which this test is allowed to let pass silently.
 	if err == nil {
-		t.Fatalf("runUpdate with service_manager=systemd-user: want a restart error in this sandboxed " +
-			"test environment (no systemctl --user session reachable), got nil — the user-scope restart " +
-			"dispatch may not have run at all")
+		t.Fatalf("runUpdate with service_manager=systemd-user: want a restart error for a unit no " +
+			"host has, got nil — the user-scope restart dispatch may not have run at all")
 	}
 	if !strings.Contains(err.Error(), "--user") {
 		t.Errorf("runUpdate with service_manager=systemd-user error = %q, want it to name the --user restart invocation it attempted", err.Error())
