@@ -17,6 +17,7 @@ const strategyOrdered = "ordered"
 type Reason string
 
 const (
+	ReasonDisabled       Reason = "disabled"
 	ReasonQuotaExhausted Reason = "quota_exhausted"
 	ReasonOffline        Reason = "offline"
 	ReasonLoading        Reason = "loading"
@@ -40,6 +41,8 @@ func availability(snap state.Snapshot, cfg *config.BackendConfig, strategy strin
 	var a Availability
 	var end time.Time
 	switch {
+	case snap.Disabled:
+		a.Reason = ReasonDisabled
 	case snap.QuotaExhausted:
 		a.Reason, end = ReasonQuotaExhausted, snap.QuotaResetAt
 	case snap.Status == state.StatusOffline:

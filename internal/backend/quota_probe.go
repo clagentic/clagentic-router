@@ -40,6 +40,9 @@ type QuotaProber struct {
 	cfg       config.QuotaProbeConfig
 	adapter   Adapter
 
+	// Skip, when set before Start, holds back the probe while it returns true.
+	Skip func() bool
+
 	// lastEventAt tracks the most recent organic (or probe) rate_limit_event, used
 	// to decide whether the idle window has elapsed.
 	lastEventAt atomic.Int64 // unix nanoseconds; 0 = never seen
@@ -124,6 +127,10 @@ func (p *QuotaProber) Start(ctx context.Context, onEvent func(resp *Response)) {
 							"last_event_age", now.Sub(lastAt).Round(time.Second))
 						continue
 					}
+				}
+
+				if p.Skip != nil && p.Skip() {
+					continue
 				}
 
 				slog.Debug("quota_probe: firing probe", "backend", p.backendID, "model", p.model())

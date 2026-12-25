@@ -179,6 +179,8 @@ func (r *Router) settleRestored(id string) {
 	}
 	back := "reset by hand"
 	switch {
+	case a.Reason == ReasonDisabled:
+		back = "enable"
 	case a.Reason == ReasonRateWindowFull:
 		back = "its window end"
 	case !a.Until.IsZero():
@@ -301,6 +303,7 @@ func (r *Router) startQuotaProbers(ctx context.Context) {
 		// Capture loop variables.
 		probeBid := bid
 		prober := p
+		prober.Skip = func() bool { return r.getState(probeBid).Snapshot().Disabled }
 		prober.Start(ctx, func(resp *backend.Response) {
 			// Probers only ever wrap ClaudeCLIAdapter (see New's construction
 			// guard above), so effectiveRateLimitEvent's header-synthesis
@@ -1555,7 +1558,7 @@ func (r *Router) offlineRecoveryProbe() {
 		}
 
 		snap := bs.Snapshot()
-		if snap.Status != state.StatusOffline {
+		if snap.Disabled || snap.Status != state.StatusOffline {
 			continue
 		}
 

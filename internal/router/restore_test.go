@@ -82,6 +82,10 @@ func TestRestore_SavedState(t *testing.T) {
 		line     []string // nil: the start says nothing about the backend
 		probed   bool     // the first health check's recovery probe calls it
 	}{
+		{name: "disabled", saved: state.Snapshot{Status: state.StatusOffline, Disabled: true},
+			status: state.StatusOffline, line: []string{"reason=disabled", "back_by=enable"}},
+		{name: "disabled, quota reset passed", saved: off(state.Snapshot{Disabled: true, QuotaExhausted: true, QuotaResetAt: past}),
+			status: state.StatusOffline, line: []string{"reason=disabled", "back_by=enable"}},
 		{name: "usable", saved: state.Snapshot{Status: state.StatusDegraded}, status: state.StatusDegraded},
 		{name: "quota reset passed", saved: off(state.Snapshot{QuotaExhausted: true, QuotaResetAt: past}),
 			status: state.StatusRecovering},

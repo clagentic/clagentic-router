@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS backend_states (
     total_calls            INTEGER NOT NULL DEFAULT 0,
     total_tokens_est       INTEGER NOT NULL DEFAULT 0,
     total_cost_usd_est     REAL NOT NULL DEFAULT 0,
-    updated_at             TEXT NOT NULL
+    updated_at             TEXT NOT NULL,
+    disabled               INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS call_log (
@@ -117,6 +118,11 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: init cache_usage schema: %w", err)
 	}
+	// The default lets a build without the column go on inserting rows.
+	if _, err := db.Exec(`ALTER TABLE backend_states ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`); err != nil && !isDuplicateColumnErr(err) {
+		db.Close()
+		return nil, fmt.Errorf("store: migrate backend_states: %w", err)
+	}
 	if err := migrateCallLog(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: migrate call_log: %w", err)
@@ -181,8 +187,8 @@ func (s *Store) SaveState(snap state.Snapshot) {
 			quota_tokens_remaining, quota_tokens_total,
 			rate_limit_reset_at, rate_window_messages, rate_window_tokens_est,
 			rate_window_start, total_calls, total_tokens_est, total_cost_usd_est,
-			updated_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			updated_at, disabled
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		snap.BackendID, string(snap.Status), snap.ConsecutiveFailures,
 		nullableTime(snap.LastSuccessAt), nullableTime(snap.LastFailureAt),
 		string(snap.LastErrorType), snap.LastErrorRaw,
@@ -190,7 +196,7 @@ func (s *Store) SaveState(snap state.Snapshot) {
 		snap.QuotaTokensRemaining, snap.QuotaTokensTotal,
 		nullableTime(snap.RateLimitResetAt), snap.RateWindowMessages, snap.RateWindowTokensEst,
 		nullableTime(snap.RateWindowStart), snap.TotalCalls, snap.TotalTokensEst, snap.TotalCostUSDEst,
-		snap.UpdatedAt.Format(time.RFC3339),
+		snap.UpdatedAt.Format(time.RFC3339), boolToInt(snap.Disabled),
 	)
 	if err != nil {
 		slog.Warn("store: save_state failed", "backend", snap.BackendID, "err", err)
@@ -210,7 +216,7 @@ func (s *Store) LoadState(backendID string) (state.Snapshot, error) {
 		       quota_tokens_remaining, quota_tokens_total,
 		       rate_limit_reset_at, rate_window_messages, rate_window_tokens_est,
 		       rate_window_start, total_calls, total_tokens_est, total_cost_usd_est,
-		       updated_at
+		       updated_at, disabled
 		FROM backend_states WHERE backend_id = ?`, backendID)
 
 	var snap state.Snapshot
@@ -228,7 +234,7 @@ func (s *Store) LoadState(backendID string) (state.Snapshot, error) {
 		&snap.QuotaTokensRemaining, &snap.QuotaTokensTotal,
 		&rateLimitResetAt, &snap.RateWindowMessages, &snap.RateWindowTokensEst,
 		&rateWindowStart, &snap.TotalCalls, &snap.TotalTokensEst, &snap.TotalCostUSDEst,
-		&updatedAt,
+		&updatedAt, &snap.Disabled,
 	)
 	if err == sql.ErrNoRows {
 		return snap, ErrNotFound

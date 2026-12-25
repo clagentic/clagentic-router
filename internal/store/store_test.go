@@ -2,8 +2,10 @@
 package store
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -390,7 +392,7 @@ func TestLoadState_UnsetTimes(t *testing.T) {
 			LastErrorType: state.ErrTypeRateLimit, LastErrorRaw: "raw",
 			QuotaExhausted: true, QuotaResetAt: at, QuotaTokensRemaining: 5, QuotaTokensTotal: 10,
 			RateLimitResetAt: at, RateWindowMessages: 2, RateWindowTokensEst: 30, RateWindowStart: at,
-			TotalCalls: 7, TotalTokensEst: 70, TotalCostUSDEst: 1.5, UpdatedAt: at,
+			TotalCalls: 7, TotalTokensEst: 70, TotalCostUSDEst: 1.5, UpdatedAt: at, Disabled: tc.name == "neither",
 		}
 		s.SaveState(want)
 		got, err := s.LoadState("b")
@@ -399,5 +401,41 @@ func TestLoadState_UnsetTimes(t *testing.T) {
 		} else if got != want {
 			t.Errorf("%s: got %+v, want %+v", tc.name, got, want)
 		}
+	}
+}
+
+// A database from a build without the disabled column gets it once; its rows
+// read as not disabled and are otherwise as they were.
+func TestOpen_AddsDisabledColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		strings.Replace(schema, ",\n    disabled               INTEGER NOT NULL DEFAULT 0", "", 1),
+		`INSERT INTO backend_states (backend_id, status, total_calls, updated_at)
+		 VALUES ('b', 'offline', 7, '2026-01-01T12:00:00Z')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`SELECT disabled FROM backend_states`); err == nil {
+		t.Fatal("the old database already has the column")
+	}
+	db.Close()
+
+	want := state.Snapshot{BackendID: "b", Status: state.StatusOffline, TotalCalls: 7,
+		QuotaTokensRemaining: -1, QuotaTokensTotal: -1, UpdatedAt: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	for i := 1; i <= 2; i++ {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("open %d: %v", i, err)
+		}
+		if got, err := s.LoadState("b"); err != nil || got != want {
+			t.Errorf("open %d: got %+v, err %v, want %+v", i, got, err, want)
+		}
+		s.Close()
 	}
 }

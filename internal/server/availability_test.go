@@ -105,8 +105,13 @@ func TestAvailability_EveryReaderAgrees(t *testing.T) {
 				r.Route(context.Background(), availReq(), []string{"b"})
 				b.err = nil
 			}},
-		{name: "offline by hand", reason: "offline", ordered: "offline",
+		{name: "disabled", reason: "disabled", ordered: "disabled",
 			put: func(r *router.Router, _ *availStub) { r.ForceDisable("b") }},
+		{name: "disabled after a failure", reason: "disabled", ordered: "disabled",
+			put: func(r *router.Router, _ *availStub) {
+				r.ApplyRateLimitEvent("b", "five_hour", "exhausted", time.Now().Add(time.Hour))
+				r.ForceDisable("b")
+			}},
 		{name: "quota exhausted", reason: "quota_exhausted", ordered: "quota_exhausted", until: true,
 			put: func(r *router.Router, _ *availStub) {
 				r.ApplyRateLimitEvent("b", "five_hour", "exhausted", time.Now().Add(time.Hour))
@@ -240,7 +245,7 @@ func TestChainGivesUp_LogsReasonsOnly(t *testing.T) {
 		want                       []string
 	}{
 		{name: "refused backends", model: "pair", code: http.StatusServiceUnavailable, answer: unavailable,
-			want: []string{`chain="\"pair\""`, `refused="b=offline c=offline"`, `note=""`}},
+			want: []string{`chain="\"pair\""`, `refused="b=offline c=disabled"`, `note=""`}},
 		{name: "no backend", model: "chain:nope,nix", code: http.StatusServiceUnavailable, answer: unavailable,
 			want: []string{`chain="\"nope,nix\""`, `note="chain has no backend"`}},
 		{name: "no backend carries tools", model: "pair", code: http.StatusUnprocessableEntity,
