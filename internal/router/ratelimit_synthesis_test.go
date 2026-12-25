@@ -6,7 +6,10 @@ package router
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +18,262 @@ import (
 	"github.com/clagentic/clagentic-router/internal/state"
 	"github.com/clagentic/clagentic-router/internal/store"
 )
+
+// headerRoute is one header-reporting API backend behind a test server,
+// routed through Router.Route with a real adapter and a real store. Both
+// background probes are off, so only the passive recovery check can bring the
+// backend back.
+type headerRoute struct {
+	provider config.AdapterType
+	r        *Router
+	st       *store.Store
+	headers  map[string]string
+}
+
+const headerBackendID = "header-b"
+
+var headerProviders = []config.AdapterType{config.AdapterOpenAIAPI, config.AdapterAnthropicAPI}
+
+func newHeaderRoute(t *testing.T, provider config.AdapterType) *headerRoute {
+	t.Helper()
+	h := &headerRoute{provider: provider}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for k, v := range h.headers {
+			w.Header().Set(k, v)
+		}
+		body := `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`
+		if provider == config.AdapterAnthropicAPI {
+			body = `{"content":[{"type":"text","text":"ok"}]}`
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	h.st = st
+
+	var adapter backend.Adapter = backend.NewOpenAIAPIAdapter(headerBackendID, "m", "test-key", srv.URL, 10*time.Second)
+	if provider == config.AdapterAnthropicAPI {
+		adapter = backend.NewAnthropicAPIAdapter(headerBackendID, "m", "test-key", srv.URL, 10*time.Second, "", "")
+	}
+	cfg := &config.Config{
+		Backends: map[string]*config.BackendConfig{headerBackendID: {Adapter: provider, Model: "m"}},
+	}
+	cfg.Routing.DegradedFailureThreshold = 3
+	cfg.Routing.OfflineFailureThreshold = 6
+	cfg.Routing.OfflineRecoveryProbeIntervalSeconds = offlineRecoveryInterval(0)
+
+	h.r = &Router{
+		cfg:      cfg,
+		states:   map[string]*state.BackendState{headerBackendID: state.New(headerBackendID)},
+		adapters: map[string]backend.Adapter{headerBackendID: adapter},
+		store:    st,
+		stopCh:   make(chan struct{}),
+	}
+	return h
+}
+
+// route sends one request answered with the given rate-limit windows. Keys are
+// "<window>.<field>" (e.g. "tokens.remaining"); reset values "future" and
+// "past" are rendered in the provider's own format, anything else verbatim.
+func (h *headerRoute) route(t *testing.T, windows map[string]string) {
+	t.Helper()
+	h.headers = map[string]string{}
+	for key, v := range windows {
+		window, field, _ := strings.Cut(key, ".")
+		if offset, ok := map[string]time.Duration{"future": 10 * time.Minute, "past": -10 * time.Second}[v]; ok {
+			v = offset.String()
+			if h.provider == config.AdapterAnthropicAPI {
+				v = time.Now().Add(offset).UTC().Format(time.RFC3339)
+			}
+		}
+		name := "x-ratelimit-" + field + "-" + window
+		if h.provider == config.AdapterAnthropicAPI {
+			name = "anthropic-ratelimit-" + window + "-" + field
+		}
+		h.headers[name] = v
+	}
+	_, _, err := h.r.Route(context.Background(), &backend.Request{
+		Messages: []backend.Message{{Role: "user", Content: "hi"}},
+	}, []string{headerBackendID})
+	if err != nil {
+		t.Fatalf("Route failed: %v", err)
+	}
+}
+
+func TestRoute_ExhaustedHeadersRecordUtilizationOne(t *testing.T) {
+	for _, provider := range headerProviders {
+		t.Run(string(provider), func(t *testing.T) {
+			h := newHeaderRoute(t, provider)
+			h.route(t, map[string]string{"tokens.remaining": "0", "tokens.limit": "1000", "tokens.reset": "future"})
+
+			row, ok := h.st.LatestQuotaSnapshot(context.Background(), headerBackendID)
+			if !ok {
+				t.Fatal("expected a quota_snapshots row, found none")
+			}
+			if row.Utilization == nil || *row.Utilization != 1.0 {
+				t.Fatalf("utilization = %v, want 1.0", row.Utilization)
+			}
+			snap := h.r.states[headerBackendID].Snapshot()
+			if !snap.QuotaExhausted || row.ResetsAt == nil || *row.ResetsAt != snap.QuotaResetAt.Unix() {
+				t.Errorf("exhausted = %v, state reset = %v, row reset = %v", snap.QuotaExhausted, snap.QuotaResetAt, row.ResetsAt)
+			}
+		})
+	}
+}
+
+// elapse moves the backend's stored quota reset d into the past, standing in
+// for d of wall clock.
+func elapse(bs *state.BackendState, d time.Duration) {
+	snap := bs.Snapshot()
+	snap.QuotaResetAt = snap.QuotaResetAt.Add(-d)
+	bs.RestoreFromSnapshot(snap)
+}
+
+func TestRoute_ExhaustedWindowComesBack(t *testing.T) {
+	const slack = 5 * time.Second
+
+	cases := []struct {
+		name       string
+		windows    map[string]string
+		staleReset bool          // an older, far-off reset is already in state
+		wantType   string        // recorded window
+		wantReset  bool          // quota_snapshots carries the provider's reset
+		backAfter  time.Duration // 0 = at the next recovery check
+		rounds     int
+	}{
+		{name: "with reset", wantType: "tokens", wantReset: true, backAfter: 10 * time.Minute,
+			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000", "tokens.reset": "future"}},
+		{name: "without reset, twice", wantType: "tokens", backAfter: exhaustedResetFallback, rounds: 2,
+			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000"}},
+		{name: "malformed reset", wantType: "tokens", backAfter: exhaustedResetFallback,
+			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000", "tokens.reset": "soon"}},
+		{name: "past reset", wantType: "tokens", wantReset: true,
+			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000", "tokens.reset": "past"}},
+		{name: "without reset over an older one", staleReset: true, wantType: "tokens", backAfter: exhaustedResetFallback,
+			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000"}},
+		{name: "past reset over an older one", staleReset: true, wantType: "tokens", wantReset: true,
+			windows: map[string]string{"tokens.remaining": "0", "tokens.limit": "1000", "tokens.reset": "past"}},
+		{name: "requests exhausted, tokens not", wantType: "requests", backAfter: exhaustedResetFallback,
+			windows: map[string]string{"tokens.remaining": "900", "tokens.limit": "1000", "requests.remaining": "0", "requests.limit": "10"}},
+		{name: "what is left rounds down to nothing, without reset", wantType: "tokens", backAfter: exhaustedResetFallback,
+			windows: map[string]string{"tokens.remaining": "1", "tokens.limit": "10000000"}},
+	}
+
+	for _, provider := range headerProviders {
+		for _, tc := range cases {
+			t.Run(string(provider)+"/"+tc.name, func(t *testing.T) {
+				h := newHeaderRoute(t, provider)
+				bs := h.r.states[headerBackendID]
+				if tc.staleReset {
+					bs.SetQuotaFromUsage(500, 1000, time.Now().Add(24*time.Hour))
+				}
+
+				for round := range max(1, tc.rounds) {
+					h.route(t, tc.windows)
+
+					row, ok := h.st.LatestQuotaSnapshot(context.Background(), headerBackendID)
+					if !ok {
+						t.Fatalf("round %d: no quota_snapshots row", round)
+					}
+					if row.RateLimitType != tc.wantType || row.Utilization == nil || !state.UtilizationExhaustsQuota(*row.Utilization) {
+						t.Fatalf("round %d: row = %s %v", round, row.RateLimitType, row.Utilization)
+					}
+					if (row.ResetsAt != nil) != tc.wantReset {
+						t.Fatalf("round %d: row reset = %v, want present=%v", round, row.ResetsAt, tc.wantReset)
+					}
+					if snap := bs.Snapshot(); !snap.QuotaExhausted || snap.Status != state.StatusOffline {
+						t.Fatalf("round %d: exhausted = %v, status = %s", round, snap.QuotaExhausted, snap.Status)
+					}
+
+					if tc.backAfter > 0 {
+						elapse(bs, tc.backAfter-slack)
+						h.r.passiveProbe()
+						if got := bs.Snapshot().Status; got != state.StatusOffline {
+							t.Fatalf("round %d: status before the reset = %s", round, got)
+						}
+						elapse(bs, slack)
+					}
+					h.r.passiveProbe()
+					if got := bs.Snapshot().Status; got != state.StatusRecovering {
+						t.Fatalf("round %d: status after the reset = %s", round, got)
+					}
+					if bid, _ := h.r.selectBest([]string{headerBackendID}, &backend.Request{}); bid != headerBackendID {
+						t.Fatalf("round %d: recovered backend not selectable", round)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRoute_UnusableHeadersRecordNothing(t *testing.T) {
+	cases := []struct {
+		name    string
+		windows map[string]string
+	}{
+		{"no headers", nil},
+		{"remaining absent", map[string]string{"tokens.limit": "1000"}},
+		{"remaining empty", map[string]string{"tokens.remaining": "", "tokens.limit": "1000"}},
+		{"remaining not an integer", map[string]string{"tokens.remaining": "none", "tokens.limit": "1000"}},
+		{"remaining negative", map[string]string{"tokens.remaining": "-1", "tokens.limit": "1000"}},
+		{"limit absent", map[string]string{"tokens.remaining": "0"}},
+		{"limit malformed", map[string]string{"tokens.remaining": "0", "tokens.limit": "many"}},
+		{"limit zero", map[string]string{"tokens.remaining": "0", "tokens.limit": "0"}},
+		{"limit negative", map[string]string{"requests.remaining": "0", "requests.limit": "-5"}},
+	}
+
+	for _, provider := range headerProviders {
+		for _, tc := range cases {
+			t.Run(string(provider)+"/"+tc.name, func(t *testing.T) {
+				h := newHeaderRoute(t, provider)
+				h.route(t, tc.windows)
+
+				if row, ok := h.st.LatestQuotaSnapshot(context.Background(), headerBackendID); ok {
+					t.Errorf("unexpected quota_snapshots row: %s %v", row.RateLimitType, row.Utilization)
+				}
+				if h.r.states[headerBackendID].Snapshot().QuotaExhausted {
+					t.Error("backend marked quota-exhausted")
+				}
+			})
+		}
+	}
+}
+
+func TestRoute_ReportedZeroReplacesInMemoryRateLimits(t *testing.T) {
+	for _, provider := range headerProviders {
+		t.Run(string(provider), func(t *testing.T) {
+			h := newHeaderRoute(t, provider)
+			bs := h.r.states[headerBackendID]
+			// Without limits no window is exhausted-capable, so the backend stays
+			// routable and only the in-memory values are under test.
+			for _, step := range []struct {
+				windows                  map[string]string
+				wantTokens, wantRequests int64
+			}{
+				{map[string]string{"tokens.remaining": "500", "requests.remaining": "7"}, 500, 7},
+				{map[string]string{"tokens.remaining": "0", "requests.remaining": "7"}, 0, 7},
+				{map[string]string{"tokens.remaining": "500", "requests.remaining": "7"}, 500, 7},
+				{map[string]string{"tokens.remaining": "0", "requests.remaining": "0"}, 0, 0},
+				{nil, 0, 0},
+				{map[string]string{"tokens.remaining": "500", "requests.remaining": "7"}, 500, 7},
+				{nil, 500, 7},
+			} {
+				h.route(t, step.windows)
+				snap := bs.Snapshot()
+				if snap.RateLimitTokensRemaining != step.wantTokens || snap.RateLimitRequestsRemaining != step.wantRequests {
+					t.Fatalf("after %v: tokens = %d, requests = %d", step.windows,
+						snap.RateLimitTokensRemaining, snap.RateLimitRequestsRemaining)
+				}
+			}
+		})
+	}
+}
 
 // TestSynthesizeRateLimitEventFromHeaders_TableDriven mirrors the
 // table-driven pattern used by claude_cli's ratelimit_test.go, applied to
@@ -86,6 +345,45 @@ func TestSynthesizeRateLimitEventFromHeaders_TableDriven(t *testing.T) {
 			},
 			wantNil:         false,
 			wantUtilization: 0,
+			wantType:        "tokens",
+		},
+		{
+			name:            "tokens exhausted wins over requests headroom",
+			info:            backend.RateLimitInfo{TokensRemainingSet: true, TokensLimit: 1000, RequestsRemaining: 5, RequestsLimit: 100},
+			wantUtilization: 1,
+			wantType:        "tokens",
+		},
+		{
+			name:            "requests exhausted wins over tokens headroom",
+			info:            backend.RateLimitInfo{TokensRemaining: 800, TokensLimit: 1000, RequestsRemainingSet: true, RequestsLimit: 100},
+			wantUtilization: 1,
+			wantType:        "requests",
+		},
+		{
+			name: "both exhausted: later requests reset wins",
+			info: backend.RateLimitInfo{
+				TokensRemainingSet: true, TokensLimit: 1000, TokensResetAt: time.Now().Add(time.Minute),
+				RequestsRemainingSet: true, RequestsLimit: 100, RequestsResetAt: time.Now().Add(time.Hour),
+			},
+			wantUtilization: 1,
+			wantType:        "requests",
+		},
+		{
+			name: "both exhausted: missing requests reset counts as the fallback time",
+			info: backend.RateLimitInfo{
+				TokensRemainingSet: true, TokensLimit: 1000, TokensResetAt: time.Now().Add(time.Second),
+				RequestsRemainingSet: true, RequestsLimit: 100,
+			},
+			wantUtilization: 1,
+			wantType:        "requests",
+		},
+		{
+			name: "both exhausted: a tokens reset past the fallback time wins",
+			info: backend.RateLimitInfo{
+				TokensRemainingSet: true, TokensLimit: 1000, TokensResetAt: time.Now().Add(time.Hour),
+				RequestsRemainingSet: true, RequestsLimit: 100,
+			},
+			wantUtilization: 1,
 			wantType:        "tokens",
 		},
 	}

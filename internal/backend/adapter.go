@@ -168,18 +168,38 @@ func ResolveWorkingDir(raw string) (string, error) {
 // provider's own "-limit" header (openai_api: x-ratelimit-limit-tokens/
 // -requests; anthropic_api: anthropic-ratelimit-tokens-limit/
 // -requests-limit) using the same best-effort parseIntHeader helper
-// already used for Remaining — no new parsing mechanism. Zero means the
-// header was absent, identically to every other field here. The router
-// uses Limit alongside Remaining to compute a synthetic utilization
-// (1.0 - remaining/limit) for quota_snapshots parity with claude_cli's
-// rate_limit_event; see router.go's recordSuccess.
+// already used for Remaining — no new parsing mechanism. A zero Limit is not
+// usable, whatever the header said. The router uses Limit alongside Remaining
+// to compute a synthetic utilization (1.0 - remaining/limit) for
+// quota_snapshots parity with claude_cli's rate_limit_event; see router.go's
+// synthesizeRateLimitEventFromHeaders.
+//
+// A Remaining of 0 means "exhausted" only when the matching RemainingSet flag
+// says the provider sent it; otherwise it means no data.
 type RateLimitInfo struct {
-	TokensRemaining   int64
-	TokensLimit       int64
-	TokensResetAt     time.Time
-	RequestsRemaining int64
-	RequestsLimit     int64
-	RequestsResetAt   time.Time
+	TokensRemaining      int64
+	TokensRemainingSet   bool
+	TokensLimit          int64
+	TokensResetAt        time.Time
+	RequestsRemaining    int64
+	RequestsRemainingSet bool
+	RequestsLimit        int64
+	RequestsResetAt      time.Time
+}
+
+// TokensRemainingKnown reports whether TokensRemaining is provider data: a
+// positive count, or a 0 the provider sent.
+func (rl RateLimitInfo) TokensRemainingKnown() bool {
+	return remainingKnown(rl.TokensRemaining, rl.TokensRemainingSet)
+}
+
+// RequestsRemainingKnown is TokensRemainingKnown for the requests window.
+func (rl RateLimitInfo) RequestsRemainingKnown() bool {
+	return remainingKnown(rl.RequestsRemaining, rl.RequestsRemainingSet)
+}
+
+func remainingKnown(remaining int64, set bool) bool {
+	return remaining > 0 || (remaining == 0 && set)
 }
 
 // Response is the output of a successful adapter invocation.

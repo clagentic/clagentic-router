@@ -277,3 +277,25 @@ func TestLatestQuotaSnapshot_NullUtilizationRoundTrips(t *testing.T) {
 		t.Errorf("utilization = %v, want nil", *got.Utilization)
 	}
 }
+
+// An exhausted window (1.0), an untouched one (0.0) and no signal (NULL) must
+// stay three different values on the way back out.
+func TestLatestQuotaSnapshot_UtilizationRoundTrips(t *testing.T) {
+	s := tempStore(t)
+	ctx := context.Background()
+
+	for backendID, want := range map[string]*float64{"full": float64Ptr(1.0), "empty": float64Ptr(0.0), "unknown": nil} {
+		if err := s.InsertQuotaSnapshot(ctx, backendID, QuotaSnapshotInput{
+			Status: "allowed", RateLimitType: "tokens", Utilization: want, RawJSON: `{}`,
+		}); err != nil {
+			t.Fatalf("insert %s: %v", backendID, err)
+		}
+		got, ok := s.LatestQuotaSnapshot(ctx, backendID)
+		if !ok {
+			t.Fatalf("%s: no row", backendID)
+		}
+		if (got.Utilization == nil) != (want == nil) || (want != nil && *got.Utilization != *want) {
+			t.Errorf("%s: utilization = %v, want %v", backendID, got.Utilization, want)
+		}
+	}
+}
