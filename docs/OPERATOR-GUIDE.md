@@ -115,6 +115,21 @@ traffic, not routed requests. On a `rejected` status (quota exhausted), the
 prober backs off to a 5-minute retry interval until it receives a
 non-rejected response.
 
+### Rate window limit
+
+`rate_window_max_messages` needs `rate_window_seconds`. Without the window length
+the count is never reset, so the limit is **not in force**: the daemon starts,
+logs one warning naming both settings, and does not refuse the backend for it. If
+you set only `rate_window_max_messages` and relied on it, add
+`rate_window_seconds`.
+
+### Quota estimates
+
+The router's estimate of a backend's remaining quota only ranks backends; it
+never refuses one, and it becomes unknown when it is out of date. When it is
+unknown and what it means in `/quota`, `/metrics` and webhooks is listed in
+[AGENT-REFERENCE.md](AGENT-REFERENCE.md#routing-invariants-an-agent-must-not-assume-around).
+
 ### Legacy / removed config keys
 
 `trusted_working_dirs` (top-level) was removed — a prior version of this

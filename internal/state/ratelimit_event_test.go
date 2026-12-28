@@ -85,14 +85,12 @@ func TestUpdateFromRateLimitEvent_NilUtilization_ClearsQuotaLowAlerted(t *testin
 	}
 }
 
-// TestUpdateFromRateLimitEvent_NilUtilization_DoesNotTouchTokens verifies
-// that when utilization is nil, quota token fields are NOT updated (we don't
-// know the actual utilization, so we must not fabricate values).
-func TestUpdateFromRateLimitEvent_NilUtilization_DoesNotTouchTokens(t *testing.T) {
+// TestUpdateFromRateLimitEvent_NilUtilization_AllowedForgetsEstimate: an
+// allowed event without a utilization says usage is below the warning
+// threshold, so an earlier estimate no longer holds. No new one is made up.
+func TestUpdateFromRateLimitEvent_NilUtilization_AllowedForgetsEstimate(t *testing.T) {
 	bs := New("test-backend")
-	// Pre-populate quota from a usage poll.
 	bs.SetQuotaFromUsage(500_000, 1_000_000, time.Now().Add(7*24*time.Hour))
-	snapBefore := bs.Snapshot()
 
 	bs.UpdateFromRateLimitEvent(RateLimitEventData{
 		Status:        "allowed",
@@ -101,15 +99,8 @@ func TestUpdateFromRateLimitEvent_NilUtilization_DoesNotTouchTokens(t *testing.T
 		Utilization:   nil,
 	})
 
-	snapAfter := bs.Snapshot()
-	// Token counts should be unchanged when utilization is absent.
-	if snapAfter.QuotaTokensRemaining != snapBefore.QuotaTokensRemaining {
-		t.Errorf("QuotaTokensRemaining changed from %d to %d on nil-utilization event",
-			snapBefore.QuotaTokensRemaining, snapAfter.QuotaTokensRemaining)
-	}
-	if snapAfter.QuotaTokensTotal != snapBefore.QuotaTokensTotal {
-		t.Errorf("QuotaTokensTotal changed from %d to %d on nil-utilization event",
-			snapBefore.QuotaTokensTotal, snapAfter.QuotaTokensTotal)
+	if got := bs.Snapshot().QuotaTokensRemaining; got != -1 {
+		t.Errorf("QuotaTokensRemaining = %d, want -1 (unknown)", got)
 	}
 }
 

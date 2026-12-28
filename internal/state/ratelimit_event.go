@@ -4,7 +4,7 @@
 // (emitted by the claude CLI in stream-json mode) to the BackendState. This
 // feeds the existing scorer without changing the state machine transitions:
 //   - utilization present → update quota fields via SetQuotaFromUsage
-//   - utilization absent (status=allowed) → clear QuotaLowAlerted if set
+//   - utilization absent, status=allowed → the quota estimate becomes unknown
 //
 // Parameters are passed as a plain struct to avoid importing backend. The
 // caller (router) owns the type conversion from backend.RateLimitEvent.
@@ -57,20 +57,22 @@ func UtilizationExhaustsQuota(utilization float64) bool {
 //   - Calls SetQuotaFromUsage with a 1e6-unit scale derived from (1-utilization).
 //   - Updates QuotaResetAt from e.ResetsAt.
 //
-// When utilization is nil (status=allowed, below threshold):
-//   - Clears QuotaLowAlerted if set (quota has recovered).
+// When utilization is nil and status is allowed (below the threshold):
+//   - The quota estimate becomes unknown and QuotaLowAlerted is cleared.
+//
+// Any other status without a utilization changes nothing: it says neither how
+// much is left nor that the request was refused.
 //
 // In both cases, stores LastQuotaSnapshot for the /v1/capacity endpoint.
 func (s *BackendState) UpdateFromRateLimitEvent(e RateLimitEventData) {
 	if e.Utilization != nil {
 		s.SetQuotaFromUsage(remainingQuotaUnits(*e.Utilization), quotaUnitScale, e.ResetsAt)
-	} else {
-		// Utilization absent means we are below the threshold — quota is OK.
-		// Clear QuotaLowAlerted so a future crossing will fire a fresh alert.
+	} else if e.Status == "allowed" {
+		// Below the threshold, by an unknown amount. Clear QuotaLowAlerted so a
+		// future crossing will fire a fresh alert.
 		s.mu.Lock()
-		if s.QuotaLowAlerted {
-			s.QuotaLowAlerted = false
-		}
+		s.QuotaTokensRemaining = -1
+		s.QuotaLowAlerted = false
 		if !e.ResetsAt.IsZero() {
 			s.QuotaResetAt = e.ResetsAt
 		}

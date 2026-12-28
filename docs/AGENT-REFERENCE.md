@@ -320,6 +320,33 @@ second call to `/v1/models`.
   `Score` applies a soft, inverse-proportional penalty once the EMA exceeds
   `routing.latency_penalty_threshold_ms` (default 15000ms): 2x threshold →
   x0.5, 4x → x0.25.
+- **The quota estimate ranks backends and never refuses one.** It lowers the
+  score below 20% remaining, never to 0, and request size is not compared with
+  it. A backend is refused for quota only when it is reported exhausted (a
+  remaining share of 0, a quota error, or a usage poll at 0).
+- **`quota_tokens_remaining` is a scaled share, not a token count** (the name is
+  historical). Read it only against `quota_tokens_total`: rate-limit events and
+  headers use a total of 1,000,000, the OpenAI usage poll uses millionths of a
+  dollar. A successful request does not lower it.
+- **It is often unknown.** Unknown is `-1` in `GET /quota` and in the webhook
+  field `snapshot.quota_tokens_remaining`, and the
+  `router_backend_quota_tokens_remaining` metric line is left out. It is unknown:
+  - before the first reading, and after a reset of the backend;
+  - once the reading's reset time has passed (a `claude_cli` event without a
+    reset time is unknown at once);
+  - 60 seconds after a reading from headers without a usable reset;
+  - for the usage poll, after three poll intervals without a successful poll, or
+    at the reset time if that comes first;
+  - after a `claude_cli` event with status `allowed` and no utilization.
+    `allowed_warning` and `rejected` events without one change nothing.
+
+  Exhaustion (`quota_exhausted`, `quota_reset_at`, offline status) does not end
+  with the estimate. The end of an estimate is not saved: after a restart a
+  saved estimate is known until the saved `quota_reset_at` (60 seconds after the
+  last update if there is none), and on a backend with a usage poller no longer
+  than three poll intervals.
+- **A llama.cpp slot reading is unknown after three poll intervals** without a
+  newer one, and an unknown reading does not refuse the backend.
 - **Quota alerts are edge-triggered, not level-triggered.**
   `state.BackendState.TestAndSetQuotaLow(threshold)` fires `quota_low`
   exactly once per threshold crossing, not on every request below
