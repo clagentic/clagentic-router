@@ -221,35 +221,57 @@ func TestAvailability_EveryReaderAgrees(t *testing.T) {
 	}
 }
 
-// When a chain gives up, one log line names the refused backends with their
-// reasons, without error text or prompt, and the answer is what it was.
+// When a chain gives up, one log line names the chain as asked for and the
+// refused backends with their reasons, or says that there was none to ask,
+// without error text or prompt, and the answer is what it was.
 func TestChainGivesUp_LogsReasonsOnly(t *testing.T) {
 	r, h, b := availFleet("scored", config.BackendConfig{})
 	b.err = &backend.InvokeError{Type: backend.ErrTypeAuth, Raw: "RAW-ERROR-TEXT"}
 	r.Route(context.Background(), availReq(), []string{"b"})
 	r.ForceDisable("c")
 
-	var logs bytes.Buffer
 	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(old)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"pair","messages":[{"role":"user","content":"PROMPT-TEXT"}]}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	const unavailable = `{"error":{"code":"backends_unavailable","message":"no available backends in chain"}}` + "\n"
+	for _, tc := range []struct {
+		name, model, tools, answer string
+		code                       int
+		want                       []string
+	}{
+		{name: "refused backends", model: "pair", code: http.StatusServiceUnavailable, answer: unavailable,
+			want: []string{`chain="\"pair\""`, `refused="b=offline c=offline"`, `note=""`}},
+		{name: "no backend", model: "chain:nope,nix", code: http.StatusServiceUnavailable, answer: unavailable,
+			want: []string{`chain="\"nope,nix\""`, `note="chain has no backend"`}},
+		{name: "no backend carries tools", model: "pair", code: http.StatusUnprocessableEntity,
+			tools:  `,"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]`,
+			answer: `"code":"no_tool_capable_backend"`,
+			want:   []string{`chain="\"pair\""`, `note="no backend of the chain can carry tools"`}},
+	} {
+		var logs bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 
-	const answer = `{"error":{"code":"backends_unavailable","message":"no available backends in chain"}}` + "\n"
-	if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != answer {
-		t.Errorf("answer = %d %q", rec.Code, rec.Body.String())
-	}
-	if got := strings.Count(logs.String(), `refused="b=offline c=offline"`); got != 1 {
-		t.Errorf("want one line naming both, got %d:\n%s", got, logs.String())
-	}
-	for _, secret := range []string{"RAW-ERROR-TEXT", "PROMPT-TEXT"} {
-		if strings.Contains(logs.String(), secret) {
-			t.Errorf("log holds %s:\n%s", secret, logs.String())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"`+tc.model+`","messages":[{"role":"user","content":"PROMPT-TEXT"}]`+tc.tools+`}`))
+		req.Header.Set("Authorization", "Bearer secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.answer) {
+			t.Errorf("%s: answer = %d %q", tc.name, rec.Code, rec.Body.String())
+		}
+		if got := strings.Count(logs.String(), `msg="router: chain gave up"`); got != 1 {
+			t.Errorf("%s: want one line, got %d:\n%s", tc.name, got, logs.String())
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(logs.String(), want) {
+				t.Errorf("%s: log lacks %s:\n%s", tc.name, want, logs.String())
+			}
+		}
+		for _, secret := range []string{"RAW-ERROR-TEXT", "PROMPT-TEXT"} {
+			if strings.Contains(logs.String(), secret) {
+				t.Errorf("%s: log holds %s:\n%s", tc.name, secret, logs.String())
+			}
 		}
 	}
 }

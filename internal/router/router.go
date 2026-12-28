@@ -290,6 +290,7 @@ func (r *Router) Stop() {
 // On success, meta describes which backend was used and at what chain position.
 func (r *Router) Route(ctx context.Context, req *backend.Request, chain []string) (*backend.Response, *RouteMeta, error) {
 	if len(chain) == 0 {
+		r.logRefused(chain, backend.RequestIDFromCtx(ctx), false)
 		return nil, nil, ErrNoChain
 	}
 
@@ -513,7 +514,7 @@ func (r *Router) Route(ctx context.Context, req *backend.Request, chain []string
 		}
 	}
 
-	r.logRefused(chain, reqID)
+	r.logRefused(chain, reqID, reqHasTools)
 
 	if r.store != nil {
 		for _, bid := range tried {
@@ -735,8 +736,10 @@ func (r *Router) FilterChainForTools(chain []string) ([]string, error) {
 // outright (see FilterChainForTools doc). ctx carries the request ID the
 // same way Route does (backend.RequestIDFromCtx); model is the caller's
 // original model string, recorded so a refused row is attributable the same
-// way a routed row's Model field is. No-op when store is nil.
+// way a routed row's Model field is. No row when store is nil; the log line of
+// a chain that gives up is written either way.
 func (r *Router) LogToolRefusal(ctx context.Context, chain []string, model string) {
+	r.logRefused(chain, backend.RequestIDFromCtx(ctx), true)
 	if r.store == nil {
 		return
 	}
@@ -818,19 +821,26 @@ func (r *Router) chainBackends(chain []string) []string {
 	return ids
 }
 
-// logRefused names in one line every backend of chain that routing refuses, and
-// why. Reasons only: no error text and nothing of the request.
-func (r *Router) logRefused(chain []string, reqID string) {
+// logRefused writes the one line of a chain that gives up: its entries as asked
+// for, every backend routing refuses and why, and whether there was none to ask.
+// No error text, and nothing of the request but those entries.
+func (r *Router) logRefused(chain []string, reqID string, hasTools bool) {
 	var refused []string
-	for _, id := range r.chainBackends(chain) {
+	ids := r.chainBackends(chain)
+	for _, id := range ids {
 		if a := r.Availability(r.getState(id).Snapshot()); !a.Usable() {
 			refused = append(refused, id+"="+string(a.Reason))
 		}
 	}
-	if len(refused) > 0 {
-		slog.Warn("router: chain gave up with refused backends",
-			"refused", strings.Join(refused, " "), "request_id", reqID)
+	var note string
+	switch {
+	case len(ids) == 0:
+		note = "chain has no backend"
+	case hasTools && len(r.filterToolCapable(ids)) == 0:
+		note = "no backend of the chain can carry tools"
 	}
+	slog.Warn("router: chain gave up", "chain", fmt.Sprintf("%.200q", strings.Join(chain, ",")),
+		"refused", strings.Join(refused, " "), "note", note, "request_id", reqID)
 }
 
 // ForceReset resets a backend's state to Unknown for re-probing.

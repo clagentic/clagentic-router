@@ -347,8 +347,12 @@ refuses.
 - Each `/doctor` result has `routable`, and `reason` and `until` when it is not.
   `probe_status` is what the live call did, whatever routing does.
 - Each `/quota` and `/v1/capacity` entry has `reason`, null when usable.
-- When a chain gives up, the daemon logs one line naming each refused backend of
-  the chain with its reason. The caller's answer does not say more than before.
+- When a chain gives up, the daemon logs one line naming the chain's entries as
+  asked for (quoted, cut at 200 characters) and each refused backend of the chain
+  with its reason. It says when the chain has no backend, or none that can carry
+  the request's tools. For a tool-bearing request with a mixed chain, the entries
+  without a tool-capable backend are already dropped from the list. The caller's
+  answer does not say more than before.
 
 ## Routing invariants an agent must not assume around
 
