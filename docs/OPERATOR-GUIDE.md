@@ -123,6 +123,18 @@ logs one warning naming both settings, and does not refuse the backend for it. I
 you set only `rate_window_max_messages` and relied on it, add
 `rate_window_seconds`.
 
+### Why a backend is not used
+
+`GET /health` lists the backends routing refuses (`refused`) and says for each
+configured chain whether it can be used now (`chains`). `status` is `degraded`
+for any of them except a busy llama.cpp server. The reasons, the `until` times
+and the `/doctor` fields are in
+[AGENT-REFERENCE.md](AGENT-REFERENCE.md#which-backends-routing-uses).
+
+`routing.strategy: ordered` also skips a backend whose message window is full or
+whose llama.cpp server is loading. Unlike `scored`, it still uses a server
+without an idle slot.
+
 ### Quota estimates
 
 The router's estimate of a backend's remaining quota only ranks backends; it

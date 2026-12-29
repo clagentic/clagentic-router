@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -479,42 +480,64 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// refusedBackend is one /health "refused" entry: a backend routing does not use.
+type refusedBackend struct {
+	BackendID     string          `json:"backend_id"`
+	Reason        router.Reason   `json:"reason"`
+	LastErrorType state.ErrorType `json:"last_error_type,omitempty"`
+	Until         interface{}     `json:"until,omitempty"`
+}
+
+// reasonOrNull is the "reason" value of an answer that keeps the field.
+func reasonOrNull(a router.Availability) interface{} {
+	if a.Usable() {
+		return nil
+	}
+	return a.Reason
+}
+
 // health handles GET /health — fast cached status.
 //
-// overall is "ok" only when every configured backend both has a resolved CLI
-// binary (or has no binary concept at all — HTTP adapters) AND is not
-// StatusOffline. A backend whose binary never resolved at startup used to be
-// invisible here — /health reported "ok" indefinitely even with 4 of 5
-// configured backends permanently unable to serve a request, because
-// ResolveBinPath's failure was WARN-only startup-log noise with no runtime
-// surface (lr-92ee18 B2). unresolved_binaries names exactly which backends
-// are in that state so an operator does not have to grep the startup log to
-// find out.
+// overall is "degraded" when routing refuses a backend for anything but a busy
+// local server, when a configured chain has no backend at all, or when a CLI
+// binary is unresolved (HTTP adapters have no binary concept). A backend whose
+// binary never resolved at startup used to be invisible here — /health reported
+// "ok" indefinitely even with 4 of 5 configured backends permanently unable to
+// serve a request, because ResolveBinPath's failure was WARN-only startup-log
+// noise with no runtime surface (lr-92ee18 B2). unresolved_binaries names
+// exactly which backends are in that state so an operator does not have to grep
+// the startup log to find out.
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 	snaps := h.router.AllSnapshots()
 	unresolved := h.router.UnresolvedBinaryBackends()
-	unresolvedSet := make(map[string]struct{}, len(unresolved))
-	for _, id := range unresolved {
-		unresolvedSet[id] = struct{}{}
-	}
+	chains, emptyChain := h.router.ChainsUsable(snaps)
+	refused := []refusedBackend{}
 
 	backendStatus := make(map[string]string, len(snaps))
 	overall := "ok"
 	for id, snap := range snaps {
 		backendStatus[id] = string(snap.Status)
-		if snap.Status == state.StatusOffline {
-			overall = "degraded"
+		a := h.router.Availability(snap)
+		if a.Usable() {
+			continue
 		}
-		if _, bad := unresolvedSet[id]; bad {
+		refused = append(refused, refusedBackend{id, a.Reason, a.LastErrorType, timeOrNull(a.Until)})
+		if a.Reason != router.ReasonNoIdleSlot {
 			overall = "degraded"
 		}
 	}
+	if len(unresolved) > 0 || emptyChain {
+		overall = "degraded"
+	}
+	slices.SortFunc(refused, func(a, b refusedBackend) int { return strings.Compare(a.BackendID, b.BackendID) })
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":              overall,
 		"version":             h.buildVersion,
 		"backends":            backendStatus,
 		"unresolved_binaries": unresolved,
+		"refused":             refused,
+		"chains":              chains,
 	})
 }
 
@@ -526,6 +549,10 @@ func (h *Handler) doctor(w http.ResponseWriter, r *http.Request) {
 		ProbeStatus string `json:"probe_status"` // "ok" | "error"
 		LatencyMS   int64  `json:"latency_ms,omitempty"`
 		Error       string `json:"error,omitempty"`
+		// What routing does, which the probe does not ask.
+		Routable bool          `json:"routable"`
+		Reason   router.Reason `json:"reason,omitempty"`
+		Until    interface{}   `json:"until,omitempty"`
 	}
 
 	results := make([]probeResult, 0, len(ids))
@@ -541,6 +568,10 @@ func (h *Handler) doctor(w http.ResponseWriter, r *http.Request) {
 		} else {
 			pr.ProbeStatus = "ok"
 		}
+		// Judged after the probe: all probes together can take two minutes.
+		snap, _ := h.router.StateSnapshot(id)
+		a := h.router.Availability(snap)
+		pr.Routable, pr.Reason, pr.Until = a.Usable(), a.Reason, timeOrNull(a.Until)
 		results = append(results, pr)
 	}
 
@@ -558,6 +589,7 @@ func (h *Handler) quota(w http.ResponseWriter, r *http.Request) {
 	for id, snap := range snaps {
 		result[id] = map[string]interface{}{
 			"status":                 string(snap.Status),
+			"reason":                 reasonOrNull(h.router.Availability(snap)),
 			"quota_exhausted":        snap.QuotaExhausted,
 			"quota_reset_at":         timeOrNull(snap.QuotaResetAt),
 			"quota_tokens_remaining": snap.QuotaTokensRemaining,
@@ -583,6 +615,7 @@ func (h *Handler) capacity(w http.ResponseWriter, r *http.Request) {
 	type backendCapacity struct {
 		BackendID         string      `json:"backend_id"`
 		Status            string      `json:"status"`
+		Reason            interface{} `json:"reason"`
 		QuotaExhausted    bool        `json:"quota_exhausted"`
 		QuotaResetAt      interface{} `json:"quota_reset_at"`
 		TotalCalls        int64       `json:"total_calls"`
@@ -604,6 +637,7 @@ func (h *Handler) capacity(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, backendCapacity{
 			BackendID:         id,
 			Status:            string(snap.Status),
+			Reason:            reasonOrNull(h.router.Availability(snap)),
 			QuotaExhausted:    snap.QuotaExhausted,
 			QuotaResetAt:      timeOrNull(snap.QuotaResetAt),
 			TotalCalls:        snap.TotalCalls,

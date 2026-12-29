@@ -39,10 +39,10 @@ send or can expect → this file.
 | POST | /model/{modelId}/invoke | AWS Bedrock Runtime InvokeModel — passthrough or `role:*` routed |
 | POST | /model/{modelId}/invoke-with-response-stream | AWS Bedrock Runtime InvokeModelWithResponseStream — passthrough or `role:*` routed |
 | GET | /v1/models | List all backends with status and capabilities |
-| GET | /v1/capacity | Per-backend capacity snapshot (utilization, reset time, score) |
-| GET | /health | Aggregated health (cached) |
-| GET | /doctor | Live probe of all backends |
-| GET | /quota | Per-backend quota and rate state |
+| GET | /v1/capacity | Per-backend capacity snapshot (utilization, reset time, `reason`) |
+| GET | /health | Aggregated health (cached), with the backends routing refuses |
+| GET | /doctor | Live probe of all backends, and whether routing uses each |
+| GET | /quota | Per-backend quota and rate state, with `reason` |
 | GET | /metrics | Prometheus text format |
 | GET | `<cache_metrics.path>` | Prometheus text format per-model cache-token aggregates — opt-in, disabled and unregistered by default (`cache_metrics.enabled: false`); default path `/metrics/cache` when enabled. See "Cache token metrics" below. |
 | GET | /logs | Recent call log (`?from=RFC3339&to=RFC3339`) |
@@ -308,6 +308,52 @@ An agent polling for chain health can distinguish "every backend is out of
 quota" from "every backend needs re-auth" from this field alone, without a
 second call to `/v1/models`.
 
+## Which backends routing uses
+
+One function decides whether routing may use a backend. Routing, `/health`,
+`/doctor`, `/quota`, `/v1/capacity` and the log take its answer, under the
+strategy in force. `/health` and `/doctor` always answer 200.
+
+| `reason` | Routing refuses the backend because | `until`, when known |
+|---|---|---|
+| `quota_exhausted` | its quota is reported used up | the quota reset |
+| `offline` | it is offline: repeated failures, an auth, quota or model error, or disabled by hand | the rate-limit reset |
+| `loading` | its llama.cpp server answered 503, still loading the model. Ends with the next good poll, or after three poll intervals without one | never |
+| `rate_window_full` | 95% of `rate_window_max_messages` is used | the end of the window; the count is cleared within 30 seconds after it |
+| `no_idle_slot` | its llama.cpp server has no idle slot. **`scored` only**: `ordered` still sends it requests | never |
+
+When several hold, the first in this table is given. A cold Ollama model is not
+`loading`: it is used and only ranked lower.
+
+The `ordered` strategy also refuses for `rate_window_full` and `loading`, which
+it used to ignore. It still uses a server without an idle slot, which `scored`
+refuses.
+
+- `/health` has `refused`, a list sorted by `backend_id` (empty, never null) of
+  `{backend_id, reason, last_error_type, until}`. `last_error_type` is given only
+  for `offline`, and is the type, never the error text. `until` (RFC 3339) is
+  left out when the end is unknown or already past.
+- `/health` has `chains`, an object from configured chain name to `true` when
+  routing may use at least one of its backends now. It does not consider tool
+  support.
+- `/health` `status` is `degraded` when a backend is refused for any reason but
+  `no_idle_slot`, when a configured chain resolves to no backend at all, or when
+  `unresolved_binaries` is not empty. Otherwise `ok`, so a chain that is `false`
+  only because its server is busy does not degrade it.
+- A backend in `unresolved_binaries` is not refused: routing tries it, and the
+  adapter looks for the program again. Until a call has failed often enough to
+  take it offline, `/doctor` shows `routable: true` beside `probe_status:
+  "error"`. Both are true.
+- Each `/doctor` result has `routable`, and `reason` and `until` when it is not.
+  `probe_status` is what the live call did, whatever routing does.
+- Each `/quota` and `/v1/capacity` entry has `reason`, null when usable.
+- When a chain gives up, the daemon logs one line naming the chain's entries as
+  asked for (quoted, cut at 200 characters) and each refused backend of the chain
+  with its reason. It says when the chain has no backend, or none that can carry
+  the request's tools. For a tool-bearing request with a mixed chain, the entries
+  without a tool-capable backend are already dropped from the list. The caller's
+  answer does not say more than before.
+
 ## Routing invariants an agent must not assume around
 
 - **`router.Score()` is pure and deterministic** — same snapshot/config/
@@ -346,7 +392,8 @@ second call to `/v1/models`.
   last update if there is none), and on a backend with a usage poller no longer
   than three poll intervals.
 - **A llama.cpp slot reading is unknown after three poll intervals** without a
-  newer one, and an unknown reading does not refuse the backend.
+  newer one, and an unknown reading does not refuse the backend (neither as
+  `no_idle_slot` nor as `loading`).
 - **Quota alerts are edge-triggered, not level-triggered.**
   `state.BackendState.TestAndSetQuotaLow(threshold)` fires `quota_low`
   exactly once per threshold crossing, not on every request below

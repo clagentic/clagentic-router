@@ -47,6 +47,27 @@ func TestSetLocalCapacity_SnapshotReflectsLatestValues(t *testing.T) {
 	}
 }
 
+// The loading mark lasts until the next reading, or until it is too old.
+func TestSetLocalCapacity_LoadingMark(t *testing.T) {
+	bs := New("test-backend")
+	bs.SetSlotPollInterval(20 * time.Millisecond)
+	for _, step := range []struct {
+		name string
+		do   func()
+		want bool
+	}{
+		{name: "loading", do: bs.SetLocalLoading, want: true},
+		{name: "next reading", do: func() { bs.SetLocalCapacity(1, 2, -1, true) }},
+		{name: "loading again", do: bs.SetLocalLoading, want: true},
+		{name: "too old", do: func() { time.Sleep(100 * time.Millisecond) }},
+	} {
+		step.do()
+		if got := bs.Snapshot().LocalLoading; got != step.want {
+			t.Errorf("%s: LocalLoading = %v, want %v", step.name, got, step.want)
+		}
+	}
+}
+
 func TestSetLocalCapacity_UnknownVRAM(t *testing.T) {
 	bs := New("test-backend")
 	bs.SetLocalCapacity(2, 4, -1.0, true) // -1 = VRAM unknown

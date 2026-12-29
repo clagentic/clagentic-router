@@ -8,14 +8,14 @@
 // config to shift routing preference without modifying code.
 //
 // Components (applied in order):
-//  1. Hard blocks: offline, quota exhausted
+//  1. Hard blocks: whatever availability refuses (availability.go)
 //  2. Quota pressure: quadratic decay below 20% remaining, never to 0
-//  3. Rate window pressure: linear penalty above 60% fill; hard block at 95%
+//  3. Rate window pressure: linear penalty above 60% fill
 //  4. Status penalties: degraded, recovering, unknown
 //  5. Cost weight: config-driven preference multiplier
 //  6. Recency bonus: decays over 1 hour
 //  7. Rate-limit window pressure: soft penalty when provider header data shows low remaining tokens
-//  8. Local slot capacity: hard block at 0 idle; tiered penalty below 25%/50% idle (llama.cpp)
+//  8. Local slot capacity: tiered penalty below 25%/50% idle (llama.cpp)
 //  9. Local model hot check: cold-start penalty when model not loaded (Ollama)
 //
 // 10. Latency penalty: inverse-proportional above threshold
@@ -39,7 +39,7 @@ import (
 const minQuotaFactor = 1e-12
 
 // Score returns a routing score for a backend.
-// 0.0 = hard block (offline, quota exhausted, rate window full, no idle slot).
+// 0.0 = hard block: exactly when availability refuses the backend.
 // >0.0 = usable; higher is better.
 //
 // routingCfg is the global routing config; it carries latency_penalty_threshold_ms
@@ -47,10 +47,7 @@ const minQuotaFactor = 1e-12
 // request's size: the quota estimate is a scaled share and not a token count.
 func Score(snap state.Snapshot, cfg *config.BackendConfig, routingCfg *config.RoutingConfig, _ int) float64 {
 	// Hard blocks — never route here
-	if snap.Status == state.StatusOffline {
-		return 0.0
-	}
-	if snap.QuotaExhausted {
+	if !availability(snap, cfg, routingCfg.Strategy, time.Now()).Usable() {
 		return 0.0
 	}
 
@@ -75,10 +72,6 @@ func Score(snap state.Snapshot, cfg *config.BackendConfig, routingCfg *config.Ro
 			// Linear penalty from 60% fill: at 60% = score*1.0, at 100% = score*0.05
 			penalty := 1.0 - (pressure-0.6)/0.4*0.95
 			score *= math.Max(0.05, penalty)
-		}
-		// Hard skip at 95% — preserve the last 5% for urgent calls
-		if pressure >= 0.95 {
-			return 0.0
 		}
 	}
 
@@ -124,10 +117,6 @@ func Score(snap state.Snapshot, cfg *config.BackendConfig, routingCfg *config.Ro
 	// Only applies when we have data (LocalSlotsTotal > 0).
 	if snap.LocalSlotsTotal > 0 {
 		ratio := float64(snap.LocalSlotsIdle) / float64(snap.LocalSlotsTotal)
-		if ratio == 0 {
-			// Hard block: no idle slots — all slots busy, caller would queue or fail.
-			return 0.0
-		}
 		if ratio < 0.25 {
 			score *= 0.3 // heavy pressure: <25% idle
 		} else if ratio < 0.5 {

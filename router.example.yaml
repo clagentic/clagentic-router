@@ -258,6 +258,9 @@ chains:
 
 # --- Routing ---
 routing:
+  # scored: the best usable backend. ordered: the first usable one in chain
+  # order. Both skip an offline or exhausted backend, a full message window and a
+  # loading llama.cpp server; only scored also skips one without an idle slot.
   strategy: scored
 
   degraded_failure_threshold: 3

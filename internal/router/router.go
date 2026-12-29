@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -203,20 +204,17 @@ func (r *Router) RegisterLlamaCppPoller(p *backend.LlamaCppPoller) {
 		if bs == nil {
 			return
 		}
-		slotsIdle := snap.SlotsIdle
-		slotsTotal := snap.TotalSlots
-		if !snap.Healthy {
-			// Server is loading; treat as 0 idle, 0 total so scorer hard-blocks.
-			slotsIdle = 0
-			slotsTotal = 0
+		if snap.Healthy {
+			// llama.cpp has no VRAM API in this slice; pass -1 (unknown).
+			// ModelHot is always true for llama.cpp (it serves one model).
+			bs.SetLocalCapacity(snap.SlotsIdle, snap.TotalSlots, -1.0, true)
+		} else {
+			bs.SetLocalLoading()
 		}
-		// llama.cpp has no VRAM API in this slice; pass -1 (unknown).
-		// ModelHot is always true for llama.cpp (it serves one model).
-		bs.SetLocalCapacity(slotsIdle, slotsTotal, -1.0, snap.Healthy)
 		slog.Debug("llamacpp_poller: capacity updated",
 			"backend", bid,
-			"slots_idle", slotsIdle,
-			"slots_total", slotsTotal,
+			"slots_idle", snap.SlotsIdle,
+			"slots_total", snap.TotalSlots,
 			"healthy", snap.Healthy,
 		)
 	}
@@ -292,6 +290,7 @@ func (r *Router) Stop() {
 // On success, meta describes which backend was used and at what chain position.
 func (r *Router) Route(ctx context.Context, req *backend.Request, chain []string) (*backend.Response, *RouteMeta, error) {
 	if len(chain) == 0 {
+		r.logRefused(chain, backend.RequestIDFromCtx(ctx), false)
 		return nil, nil, ErrNoChain
 	}
 
@@ -515,6 +514,8 @@ func (r *Router) Route(ctx context.Context, req *backend.Request, chain []string
 		}
 	}
 
+	r.logRefused(chain, reqID, reqHasTools)
+
 	if r.store != nil {
 		for _, bid := range tried {
 			r.store.LogCall(store.CallLogInput{
@@ -735,8 +736,10 @@ func (r *Router) FilterChainForTools(chain []string) ([]string, error) {
 // outright (see FilterChainForTools doc). ctx carries the request ID the
 // same way Route does (backend.RequestIDFromCtx); model is the caller's
 // original model string, recorded so a refused row is attributable the same
-// way a routed row's Model field is. No-op when store is nil.
+// way a routed row's Model field is. No row when store is nil; the log line of
+// a chain that gives up is written either way.
 func (r *Router) LogToolRefusal(ctx context.Context, chain []string, model string) {
+	r.logRefused(chain, backend.RequestIDFromCtx(ctx), true)
 	if r.store == nil {
 		return
 	}
@@ -782,6 +785,62 @@ func (r *Router) AllSnapshots() map[string]state.Snapshot {
 		result[id] = bs.Snapshot()
 	}
 	return result
+}
+
+// Availability reports whether routing may use the backend of snap now, under
+// the configured strategy.
+func (r *Router) Availability(snap state.Snapshot) Availability {
+	return availability(snap, r.cfg.Backends[snap.BackendID], r.cfg.Routing.Strategy, time.Now())
+}
+
+// ChainsUsable reports for each configured chain whether routing may use one of
+// its backends now, judged on snaps. empty is true when a configured chain
+// resolves to no backend at all.
+func (r *Router) ChainsUsable(snaps map[string]state.Snapshot) (usable map[string]bool, empty bool) {
+	usable = make(map[string]bool, len(r.cfg.Chains))
+	for name, chain := range r.cfg.Chains {
+		ids := r.chainBackends(chain)
+		empty = empty || len(ids) == 0
+		usable[name] = slices.ContainsFunc(ids, func(id string) bool {
+			return r.Availability(snaps[id]).Usable()
+		})
+	}
+	return usable, empty
+}
+
+// chainBackends lists every configured backend of chain once, in chain order.
+func (r *Router) chainBackends(chain []string) []string {
+	var ids []string
+	for _, entry := range chain {
+		for _, id := range r.resolveChainEntry(entry) {
+			if _, ok := r.states[id]; ok && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
+// logRefused writes the one line of a chain that gives up: its entries as asked
+// for, every backend routing refuses and why, and whether there was none to ask.
+// No error text, and nothing of the request but those entries.
+func (r *Router) logRefused(chain []string, reqID string, hasTools bool) {
+	var refused []string
+	ids := r.chainBackends(chain)
+	for _, id := range ids {
+		if a := r.Availability(r.getState(id).Snapshot()); !a.Usable() {
+			refused = append(refused, id+"="+string(a.Reason))
+		}
+	}
+	var note string
+	switch {
+	case len(ids) == 0:
+		note = "chain has no backend"
+	case hasTools && len(r.filterToolCapable(ids)) == 0:
+		note = "no backend of the chain can carry tools"
+	}
+	slog.Warn("router: chain gave up", "chain", fmt.Sprintf("%.200q", strings.Join(chain, ",")),
+		"refused", strings.Join(refused, " "), "note", note, "request_id", reqID)
 }
 
 // ForceReset resets a backend's state to Unknown for re-probing.
@@ -935,14 +994,11 @@ const nearTieEpsilon = 0.05
 // chosen uniformly at random — this spreads load and prevents thundering-herd
 // routing without masking real score differences. Returns ("", 0) if all score 0.
 func (r *Router) selectBest(candidates []string, req *backend.Request) (string, float64) {
-	if r.cfg.Routing.Strategy == "ordered" {
-		// Ordered strategy: return first non-offline candidate, no scoring
+	if r.cfg.Routing.Strategy == strategyOrdered {
+		// Ordered strategy: return first usable candidate, no scoring
 		for _, bid := range candidates {
-			if bs, ok := r.states[bid]; ok {
-				snap := bs.Snapshot()
-				if snap.Status != state.StatusOffline && !snap.QuotaExhausted {
-					return bid, 1.0 // score=1.0 sentinel for ordered strategy
-				}
+			if bs, ok := r.states[bid]; ok && r.Availability(bs.Snapshot()).Usable() {
+				return bid, 1.0 // score=1.0 sentinel for ordered strategy
 			}
 		}
 		return "", 0
