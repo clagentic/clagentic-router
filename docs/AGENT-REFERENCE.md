@@ -366,7 +366,8 @@ error type.
 With a database, a start restores each backend's status, failure count, last
 success and failure, quota, message window, totals and the disabled mark. The
 session cost, the latency average, header windows and local server readings start
-empty. A row that cannot be read gives one warning and a fresh state.
+empty. A row that cannot be read gives one warning and a fresh state; a disabled
+mark in that row is lost, so disable the backend again.
 
 A restart therefore does not clear an offline backend. At the start:
 

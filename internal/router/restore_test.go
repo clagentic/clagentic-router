@@ -147,8 +147,12 @@ func TestRestore_SavedState(t *testing.T) {
 			t.Logf("%s: %s", tc.name, logs)
 		}
 		r.offlineRecoveryProbe()
-		if (calls == 1) != tc.probed {
-			t.Errorf("%s: recovery probe calls = %d, want probed=%v", tc.name, calls, tc.probed)
+		wantCalls := 0
+		if tc.probed {
+			wantCalls = 1
+		}
+		if calls != wantCalls {
+			t.Errorf("%s: recovery probe calls = %d, want %d", tc.name, calls, wantCalls)
 		}
 	}
 }
