@@ -33,9 +33,7 @@ func writeFakeCodexDebugModelsBin(t *testing.T, dir, stdout, stderr string, exit
 	if exitCode != 0 {
 		script += "exit " + string(rune('0'+exitCode)) + "\n"
 	}
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake codex bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 
@@ -49,9 +47,7 @@ func writeHangingFakeBin(t *testing.T, dir string) string {
 	t.Helper()
 	binPath := filepath.Join(dir, "codex")
 	script := "#!/bin/sh\nexec sleep 300\n"
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write hanging fake bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 
@@ -64,9 +60,7 @@ func writeOversizedFakeBin(t *testing.T, dir string, n int) string {
 	binPath := filepath.Join(dir, "codex")
 	filler := strings.Repeat("x", n)
 	script := "#!/bin/sh\nprintf '%s' " + shellQuote(filler) + "\n"
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write oversized fake bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 
@@ -336,9 +330,7 @@ func writeFakeCodexDebugModelsBinWithEnvDump(t *testing.T, dir, envFile, catalog
 	script := "#!/bin/sh\n" +
 		"env > " + envFile + "\n" +
 		"printf '%s' " + shellQuote(catalog) + "\n"
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake codex bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 

@@ -15,8 +15,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+// writeProgram writes an executable while no other goroutine can fork. A child
+// forked while the file is open for writing holds that descriptor until its
+// exec, and starting the program in that window fails with "text file busy".
+// Every test that writes a program and then runs it goes through here.
+func writeProgram(t *testing.T, path, script string) {
+	t.Helper()
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+		t.Fatalf("write program: %v", err)
+	}
+}
 
 // writeFakeBin writes a shell script that records its own argv to argsFile
 // and then writes output to stdout, then makes it executable.
@@ -29,9 +43,7 @@ func writeFakeBin(t *testing.T, dir, name, stdout string) string {
 		"printf '%s\\n' \"$@\" > " + argsFile + "\n" +
 		"printf '%s' " + shellQuote(stdout) + "\n"
 	binPath := filepath.Join(dir, name)
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 

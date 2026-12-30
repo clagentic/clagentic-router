@@ -17,7 +17,6 @@ package backend
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -35,9 +34,7 @@ func writeFakeBinExit(t *testing.T, dir, name, stdout, stderr string, exitCode i
 		"printf '%s' " + shellQuote(stderr) + " >&2\n" +
 		"exit " + itoa(exitCode) + "\n"
 	binPath := filepath.Join(dir, name)
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 

@@ -10,7 +10,6 @@ package backend
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -25,9 +24,7 @@ func writeFakeCodexBinJSONL(t *testing.T, dir, stdout string, exitCode int) stri
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' " + shellQuote(stdout) + "\n" +
 		"exit " + itoa(exitCode) + "\n"
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake codex bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 

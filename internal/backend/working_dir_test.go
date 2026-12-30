@@ -29,9 +29,7 @@ func writeFakeBinWithCwd(t *testing.T, dir, name, stdout, cwdFile string) string
 		"pwd > " + cwdFile + "\n" +
 		"printf '%s' " + shellQuote(stdout) + "\n"
 	binPath := filepath.Join(dir, name)
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 

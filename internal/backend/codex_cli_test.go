@@ -28,9 +28,7 @@ func writeFakeCodexBinWithEnvDump(t *testing.T, dir, envFile, stdout string) str
 	script := "#!/bin/sh\n" +
 		"env > " + envFile + "\n" +
 		"printf '%s' " + shellQuote(stdout) + "\n"
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake codex bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 
@@ -166,9 +164,7 @@ func writeFakeCodexBinFailing(t *testing.T, dir string, preambleLen int) string 
 		"printf '%s' " + shellQuote(preamble) + " >&2\n" +
 		"printf '%s\\n' " + shellQuote("stream disconnected before completion: failed to load AWS credentials: an error occurred while loading credentials") + " >&2\n" +
 		"exit 1\n"
-	if err := os.WriteFile(binPath, []byte(script), 0755); err != nil {
-		t.Fatalf("write fake codex bin: %v", err)
-	}
+	writeProgram(t, binPath, script)
 	return binPath
 }
 
