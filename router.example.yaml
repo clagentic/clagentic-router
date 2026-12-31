@@ -286,6 +286,9 @@ routing:
   # Quota/rate-limit offlines with a known future reset time are NOT probed here;
   # TryRecover() already owns those and probing them early would violate the
   # provider's back-off window.
+  # A restart does not clear an offline backend (except one with a wrong model
+  # setting, which then gets one request), and a disabled backend is never
+  # probed.
   # Default: 300 (5 minutes). Set to 0 to disable (strict manual-intervention
   # semantics — operator must use /backends/{id}/reset to re-enable).
 

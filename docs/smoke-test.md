@@ -79,7 +79,7 @@ LOG_LEVEL=debug CLAGENTIC_ROUTER_TOKEN=test ./scripts/smoke-test.sh
 ### 3. Backend control
 | Check | Expected |
 |---|---|
-| `POST /backends/{id}/disable` | 200; backend status becomes `offline` in `/quota` |
+| `POST /backends/{id}/disable` | 200; `/quota` shows status `offline` and reason `disabled` |
 | `POST /backends/{id}/enable` | 200 |
 | `POST /backends/{id}/reset` | 200 |
 
@@ -143,9 +143,9 @@ Check `make build` output and that `PORT` is not taken.
 Run `curl $OLLAMA_URL/api/tags` to verify connectivity and confirm `phi4-mini` is present.
 Load with: `curl -X POST $OLLAMA_URL/api/pull -d '{"name":"phi4-mini"}'`
 
-**Section 3 (disable/enable)** — If `/quota` does not show `offline` immediately after
-disable, check that the store round-trip is flushing state synchronously. This is a known
-test surface for the state machine.
+**Section 3 (disable/enable)** — `/quota` shows status `offline` and reason `disabled`
+as soon as the disable call returns 200. It reads the router's state in memory, not the
+store, so if it shows anything else, check the answer of the disable call.
 
 **Section 4 (webhook)** — The webhook URL does not need to be reachable for CRUD tests.
 Delivery is not tested in the smoke test (no listener); delivery is covered by

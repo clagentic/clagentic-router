@@ -2,10 +2,14 @@
 package store
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/clagentic/clagentic-router/internal/state"
 )
 
 // TestOpen_FilePermissions verifies that Open creates the DB file with mode 0600.
@@ -364,5 +368,74 @@ func TestStore_PersistenceAcrossOps(t *testing.T) {
 	}
 	if len(rows) != 1 {
 		t.Errorf("expected 1 persisted row, got %d", len(rows))
+	}
+}
+
+// A backend that never failed or never succeeded has NULL in that column; its
+// saved state loads like any other.
+func TestLoadState_UnsetTimes(t *testing.T) {
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name             string
+		success, failure time.Time
+	}{
+		{name: "no failure", success: at},
+		{name: "no success", failure: at},
+		{name: "neither"},
+		{name: "both", success: at, failure: at},
+	}
+	for _, tc := range cases {
+		s := tempStore(t)
+		want := state.Snapshot{
+			BackendID: "b", Status: state.StatusDegraded, ConsecutiveFailures: 3,
+			LastSuccessAt: tc.success, LastFailureAt: tc.failure,
+			LastErrorType: state.ErrTypeRateLimit, LastErrorRaw: "raw",
+			QuotaExhausted: true, QuotaResetAt: at, QuotaTokensRemaining: 5, QuotaTokensTotal: 10,
+			RateLimitResetAt: at, RateWindowMessages: 2, RateWindowTokensEst: 30, RateWindowStart: at,
+			TotalCalls: 7, TotalTokensEst: 70, TotalCostUSDEst: 1.5, UpdatedAt: at, Disabled: tc.name == "neither",
+		}
+		s.SaveState(want)
+		got, err := s.LoadState("b")
+		if err != nil {
+			t.Errorf("%s: LoadState: %v", tc.name, err)
+		} else if got != want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, got, want)
+		}
+	}
+}
+
+// A database from a build without the disabled column gets it once; its rows
+// read as not disabled and are otherwise as they were.
+func TestOpen_AddsDisabledColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		strings.Replace(schema, ",\n    disabled               INTEGER NOT NULL DEFAULT 0", "", 1),
+		`INSERT INTO backend_states (backend_id, status, total_calls, updated_at)
+		 VALUES ('b', 'offline', 7, '2026-01-01T12:00:00Z')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`SELECT disabled FROM backend_states`); err == nil {
+		t.Fatal("the old database already has the column")
+	}
+	db.Close()
+
+	want := state.Snapshot{BackendID: "b", Status: state.StatusOffline, TotalCalls: 7,
+		QuotaTokensRemaining: -1, QuotaTokensTotal: -1, UpdatedAt: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	for i := 1; i <= 2; i++ {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("open %d: %v", i, err)
+		}
+		if got, err := s.LoadState("b"); err != nil || got != want {
+			t.Errorf("open %d: got %+v, err %v, want %+v", i, got, err, want)
+		}
+		s.Close()
 	}
 }

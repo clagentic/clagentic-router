@@ -24,6 +24,10 @@ func TestAvailability_ReasonAndUntil(t *testing.T) {
 		want     Availability
 	}{
 		{name: "usable", snap: state.Snapshot{Status: state.StatusDegraded}},
+		{name: "disabled before every other reason",
+			snap: state.Snapshot{Status: state.StatusOffline, Disabled: true, LastErrorType: state.ErrTypeAuth,
+				QuotaExhausted: true, QuotaResetAt: ahead, RateLimitResetAt: ahead},
+			want: Availability{Reason: ReasonDisabled}},
 		{name: "quota reset ahead", snap: state.Snapshot{Status: state.StatusOffline, QuotaExhausted: true, QuotaResetAt: ahead},
 			want: Availability{Reason: ReasonQuotaExhausted, Until: ahead}},
 		{name: "quota reset past", snap: state.Snapshot{QuotaExhausted: true, QuotaResetAt: past},

@@ -297,3 +297,21 @@ func TestQuotaProber_StopTerminatesGoroutine(t *testing.T) {
 		t.Fatal("Stop() did not return within 2s; goroutine may be stuck")
 	}
 }
+
+// While Skip says so, a due probe sends no call.
+func TestQuotaProber_SkipHoldsBackTheProbe(t *testing.T) {
+	adp := &fakeAdapter{id: "test"}
+	p := NewQuotaProber("test", config.QuotaProbeConfig{Enabled: true, Interval: config.Duration(10 * time.Millisecond)}, adp)
+	var asked atomic.Int32
+	p.Skip = func() bool { asked.Add(1); return true }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	p.Start(ctx, func(*Response) {})
+	<-ctx.Done()
+	p.Stop()
+
+	if asked.Load() == 0 || adp.callCount() != 0 {
+		t.Errorf("Skip asked %d times, probe calls = %d, want asked and no call", asked.Load(), adp.callCount())
+	}
+}

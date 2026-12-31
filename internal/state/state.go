@@ -73,6 +73,8 @@ type BackendState struct {
 	LastFailureAt       time.Time // zero = never
 	LastErrorType       ErrorType
 	LastErrorRaw        string
+	// Disabled is set and cleared by a person only. The state goes on underneath.
+	Disabled bool
 
 	// Quota (hard limit — daily/monthly credit)
 	QuotaExhausted       bool
@@ -149,6 +151,7 @@ type Snapshot struct {
 	LastFailureAt       time.Time
 	LastErrorType       ErrorType
 	LastErrorRaw        string
+	Disabled            bool // Status is offline while set
 
 	QuotaExhausted       bool
 	QuotaResetAt         time.Time
@@ -226,6 +229,7 @@ func (s *BackendState) Snapshot() Snapshot {
 		LastFailureAt:              s.LastFailureAt,
 		LastErrorType:              s.LastErrorType,
 		LastErrorRaw:               s.LastErrorRaw,
+		Disabled:                   s.Disabled,
 		QuotaExhausted:             s.QuotaExhausted,
 		QuotaResetAt:               s.QuotaResetAt,
 		QuotaTokensRemaining:       s.quotaRemainingAt(now),
@@ -253,6 +257,9 @@ func (s *BackendState) Snapshot() Snapshot {
 		LastQuotaSnapshot:          s.LastQuotaSnapshot,
 		LastRecoveryProbeAt:        s.LastRecoveryProbeAt,
 		UpdatedAt:                  s.UpdatedAt,
+	}
+	if s.Disabled {
+		snap.Status = StatusOffline
 	}
 	if s.localReadingTTL > 0 && now.Sub(s.LocalCapacityUpdatedAt) >= s.localReadingTTL {
 		snap.LocalSlotsIdle, snap.LocalSlotsTotal = 0, 0
@@ -376,7 +383,11 @@ func (s *BackendState) RecordFailure(errType ErrorType, errRaw string, resetAt t
 	}
 
 	s.UpdatedAt = now
-	return StatusChange{BackendID: s.BackendID, From: prev, To: s.Status, ErrorType: errType}
+	to := s.Status
+	if s.Disabled {
+		prev, to = StatusOffline, StatusOffline // what readers see does not change
+	}
+	return StatusChange{BackendID: s.BackendID, From: prev, To: to, ErrorType: errType}
 }
 
 // TryRecover checks if a quota/rate-limit reset time has passed and transitions
@@ -390,7 +401,7 @@ func (s *BackendState) TryRecover() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.Status != StatusOffline {
+	if s.Disabled || s.Status != StatusOffline {
 		return false
 	}
 
@@ -466,10 +477,12 @@ func (s *BackendState) RecoveryProbeDue(intervalSeconds int) bool {
 	return time.Since(s.LastRecoveryProbeAt) >= time.Duration(intervalSeconds)*time.Second
 }
 
-// ForceOffline manually sets the backend offline. Used by /backends/{id}/disable.
+// ForceOffline disables the backend until ForceReset. Used by
+// /backends/{id}/disable.
 func (s *BackendState) ForceOffline() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.Disabled = true
 	s.Status = StatusOffline
 	s.UpdatedAt = time.Now().UTC()
 }
@@ -480,6 +493,7 @@ func (s *BackendState) ForceReset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Status = StatusUnknown
+	s.Disabled = false
 	s.ConsecutiveFailures = 0
 	s.QuotaExhausted = false
 	s.QuotaResetAt = time.Time{}
@@ -526,6 +540,7 @@ func (s *BackendState) RestoreFromSnapshot(snap Snapshot) {
 	s.LastFailureAt = snap.LastFailureAt
 	s.LastErrorType = snap.LastErrorType
 	s.LastErrorRaw = snap.LastErrorRaw
+	s.Disabled = snap.Disabled
 	s.QuotaExhausted = snap.QuotaExhausted
 	s.QuotaResetAt = snap.QuotaResetAt
 	s.QuotaTokensRemaining = snap.QuotaTokensRemaining
@@ -534,6 +549,11 @@ func (s *BackendState) RestoreFromSnapshot(snap Snapshot) {
 	s.quotaEstimateEnds = snap.QuotaResetAt
 	if s.quotaEstimateEnds.IsZero() {
 		s.quotaEstimateEnds = snap.UpdatedAt.Add(EstimateFallbackTTL)
+	}
+	// No probe calls a backend with a wrong model setting, so a start gives it
+	// one request, in case the setting was corrected.
+	if s.Status == StatusOffline && s.LastErrorType == ErrTypeModelConfig {
+		s.Status, s.ConsecutiveFailures = StatusUnknown, 0
 	}
 	if s.QuotaExhausted {
 		s.Status = StatusOffline // a saved pair that does not fit

@@ -114,17 +114,21 @@ type Router struct {
 // store may be nil (no persistence). alertHook may be nil.
 func New(cfg *config.Config, adapters map[string]backend.Adapter, st *store.Store, hook AlertHook) *Router {
 	states := make(map[string]*state.BackendState, len(adapters))
+	var restored []string
 	for id := range adapters {
-		// Try to restore from store; fall back to fresh state.
-		if st != nil {
-			if snap, err := st.LoadState(id); err == nil {
-				bs := state.New(id)
-				bs.RestoreFromSnapshot(snap)
-				states[id] = bs
-				continue
-			}
-		}
 		states[id] = state.New(id)
+		if st == nil {
+			continue
+		}
+		snap, err := st.LoadState(id)
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				slog.Warn("router: saved state not readable, starting fresh", "backend", id, "err", err)
+			}
+			continue
+		}
+		states[id].RestoreFromSnapshot(snap)
+		restored = append(restored, id)
 	}
 	// Build quota probers for claude_cli backends that have quota_probe.enabled.
 	probers := make(map[string]*backend.QuotaProber)
@@ -143,7 +147,7 @@ func New(cfg *config.Config, adapters map[string]backend.Adapter, st *store.Stor
 		}
 		probers[id] = backend.NewQuotaProber(id, bcfg.QuotaProbe, adp)
 	}
-	return &Router{
+	r := &Router{
 		cfg:          cfg,
 		states:       states,
 		adapters:     adapters,
@@ -152,6 +156,44 @@ func New(cfg *config.Config, adapters map[string]backend.Adapter, st *store.Stor
 		stopCh:       make(chan struct{}),
 		quotaProbers: probers,
 	}
+	slices.Sort(restored)
+	for _, id := range restored {
+		r.settleRestored(id)
+	}
+	return r
+}
+
+// settleRestored ends what ran out while the router was down, and logs what
+// keeps a restored backend unused and what brings it back. The saved error text
+// stays out of the log.
+func (r *Router) settleRestored(id string) {
+	bs := r.states[id]
+	bs.TryRecover()
+	if cfg := r.cfg.Backends[id]; cfg != nil {
+		bs.UpdateRateWindow(cfg.RateWindowSeconds)
+	}
+	snap := bs.Snapshot()
+	a := r.Availability(snap)
+	if a.Usable() {
+		return
+	}
+	back := "reset by hand"
+	switch {
+	case a.Reason == ReasonDisabled:
+		back = "enable"
+	case a.Reason == ReasonRateWindowFull:
+		back = "its window end"
+	case !a.Until.IsZero():
+		back = "its reset"
+	// The probe passes over a wrong model setting.
+	case r.cfg.Routing.OfflineRecoveryProbeInterval() > 0 && snap.LastErrorType != state.ErrTypeModelConfig:
+		back = "recovery probe"
+	}
+	attrs := []any{"backend", id, "reason", a.Reason}
+	if !a.Until.IsZero() {
+		attrs = append(attrs, "until", a.Until.Format(time.RFC3339))
+	}
+	slog.Info("router: restored backend is not used", append(attrs, "back_by", back)...)
 }
 
 // RegisterUsagePollers attaches usage pollers to the router.
@@ -261,6 +303,7 @@ func (r *Router) startQuotaProbers(ctx context.Context) {
 		// Capture loop variables.
 		probeBid := bid
 		prober := p
+		prober.Skip = func() bool { return r.getState(probeBid).Snapshot().Disabled }
 		prober.Start(ctx, func(resp *backend.Response) {
 			// Probers only ever wrap ClaudeCLIAdapter (see New's construction
 			// guard above), so effectiveRateLimitEvent's header-synthesis
@@ -1515,7 +1558,7 @@ func (r *Router) offlineRecoveryProbe() {
 		}
 
 		snap := bs.Snapshot()
-		if snap.Status != state.StatusOffline {
+		if snap.Disabled || snap.Status != state.StatusOffline {
 			continue
 		}
 
@@ -1531,10 +1574,9 @@ func (r *Router) offlineRecoveryProbe() {
 		// makes an invalid model name valid, so this is not "pending a
 		// reset" (HasPendingReset above is quota/rate-limit-specific and
 		// would not catch this) but the same "do not re-probe" contract
-		// applies. An operator must fix router.yaml and call
-		// POST /backends/{id}/reset (ForceReset) to clear this; only that
-		// clears LastErrorType, so this skip does not need its own recovery
-		// path here.
+		// applies. An operator fixes router.yaml and then restarts, which
+		// gives the backend one request, or calls POST /backends/{id}/reset,
+		// so this skip does not need its own recovery path here.
 		if snap.LastErrorType == state.ErrTypeModelConfig {
 			continue
 		}

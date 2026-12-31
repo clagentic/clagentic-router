@@ -135,6 +135,23 @@ and the `/doctor` fields are in
 whose llama.cpp server is loading. Unlike `scored`, it still uses a server
 without an idle slot.
 
+### Disabling a backend, and restarts
+
+`POST /backends/{id}/disable` takes a backend out until `enable` or `reset`, over
+restarts too.
+
+A restart no longer clears an offline backend. It comes back at its reset time or
+by the recovery probe. With the probe set to 0, the way back is
+`POST /backends/{id}/reset`. A wrong model setting is the exception: correct it
+and restart. The start logs one line for each backend it does not use.
+
+After updating to this version, disable again any backend you had disabled
+before: the older version did not record it. Going back to an older version loses
+the disabled mark as well, so disable again there.
+
+Details, and how each case comes back, are in
+[AGENT-REFERENCE.md](AGENT-REFERENCE.md#what-a-restart-keeps).
+
 ### Quota estimates
 
 The router's estimate of a backend's remaining quota only ranks backends; it
